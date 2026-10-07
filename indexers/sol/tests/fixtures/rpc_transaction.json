@@ -1,0 +1,424 @@
+{
+  "slot": 260000000,
+  "blockTime": 1700100000,
+  "version": 0,
+  "meta": {
+    "err": null,
+    "status": {
+      "Ok": null
+    },
+    "fee": 5000,
+    "computeUnitsConsumed": 61234,
+    "innerInstructions": [
+      {
+        "index": 3,
+        "instructions": [
+          {
+            "program": "spl-token",
+            "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "parsed": {
+              "type": "getAccountDataSize",
+              "info": {
+                "extensionTypes": [
+                  "immutableOwner"
+                ],
+                "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA"
+              }
+            },
+            "stackHeight": 2
+          },
+          {
+            "program": "system",
+            "programId": "11111111111111111111111111111111",
+            "parsed": {
+              "type": "createAccount",
+              "info": {
+                "lamports": 2039280,
+                "newAccount": "WatchedUsdcAta11111111111111111111111111111",
+                "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                "source": "SenderAddr111111111111111111111111111111111",
+                "space": 165
+              }
+            },
+            "stackHeight": 2
+          },
+          {
+            "program": "spl-token",
+            "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "parsed": {
+              "type": "initializeImmutableOwner",
+              "info": {
+                "account": "WatchedUsdcAta11111111111111111111111111111"
+              }
+            },
+            "stackHeight": 2
+          },
+          {
+            "program": "spl-token",
+            "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "parsed": {
+              "type": "initializeAccount3",
+              "info": {
+                "account": "WatchedUsdcAta11111111111111111111111111111",
+                "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+                "owner": "WatchedAddr1111111111111111111111111111111"
+              }
+            },
+            "stackHeight": 2
+          }
+        ]
+      },
+      {
+        "index": 5,
+        "instructions": [
+          {
+            "program": "system",
+            "programId": "11111111111111111111111111111111",
+            "parsed": {
+              "type": "transfer",
+              "info": {
+                "source": "SenderAddr111111111111111111111111111111111",
+                "destination": "WatchedAddr1111111111111111111111111111111",
+                "lamports": 10000000
+              }
+            },
+            "stackHeight": 2
+          },
+          {
+            "program": "spl-token",
+            "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "parsed": {
+              "type": "transfer",
+              "info": {
+                "amount": "3000000",
+                "authority": "SenderAddr111111111111111111111111111111111",
+                "destination": "WatchedUsdtAta11111111111111111111111111111",
+                "source": "SenderUsdtAta111111111111111111111111111111"
+              }
+            },
+            "stackHeight": 2
+          },
+          {
+            "program": "spl-token",
+            "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "parsed": {
+              "type": "transfer",
+              "info": {
+                "amount": "99000000",
+                "authority": "SenderAddr111111111111111111111111111111111",
+                "destination": "WatchedFakeAta11111111111111111111111111111",
+                "source": "SenderFakeAta111111111111111111111111111111"
+              }
+            },
+            "stackHeight": 2
+          },
+          {
+            "program": "system",
+            "programId": "11111111111111111111111111111111",
+            "parsed": {
+              "type": "transfer",
+              "info": {
+                "source": "SenderAddr111111111111111111111111111111111",
+                "destination": "OtherAddr11111111111111111111111111111111111",
+                "lamports": 5000
+              }
+            },
+            "stackHeight": 2
+          }
+        ]
+      }
+    ],
+    "postTokenBalances": [
+      {
+        "accountIndex": 3,
+        "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+        "owner": "WatchedAddr1111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "7000000",
+          "decimals": 6,
+          "uiAmount": 7.0,
+          "uiAmountString": "7.0"
+        }
+      },
+      {
+        "accountIndex": 4,
+        "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+        "owner": "SenderAddr111111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "0",
+          "decimals": 6,
+          "uiAmount": 0.0,
+          "uiAmountString": "0.0"
+        }
+      },
+      {
+        "accountIndex": 8,
+        "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        "owner": "WatchedAddr1111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "3000000",
+          "decimals": 6,
+          "uiAmount": 3.0,
+          "uiAmountString": "3.0"
+        }
+      },
+      {
+        "accountIndex": 9,
+        "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        "owner": "SenderAddr111111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "0",
+          "decimals": 6,
+          "uiAmount": 0.0,
+          "uiAmountString": "0.0"
+        }
+      },
+      {
+        "accountIndex": 10,
+        "mint": "FakeUSDTmint1111111111111111111111111111111",
+        "owner": "WatchedAddr1111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "99000000",
+          "decimals": 6,
+          "uiAmount": 99.0,
+          "uiAmountString": "99.0"
+        }
+      },
+      {
+        "accountIndex": 11,
+        "mint": "FakeUSDTmint1111111111111111111111111111111",
+        "owner": "SenderAddr111111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "0",
+          "decimals": 6,
+          "uiAmount": 0.0,
+          "uiAmountString": "0.0"
+        }
+      }
+    ],
+    "preTokenBalances": [
+      {
+        "accountIndex": 4,
+        "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+        "owner": "SenderAddr111111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "7000000",
+          "decimals": 6,
+          "uiAmount": 7.0,
+          "uiAmountString": "7.0"
+        }
+      },
+      {
+        "accountIndex": 9,
+        "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        "owner": "SenderAddr111111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "3000000",
+          "decimals": 6,
+          "uiAmount": 3.0,
+          "uiAmountString": "3.0"
+        }
+      },
+      {
+        "accountIndex": 11,
+        "mint": "FakeUSDTmint1111111111111111111111111111111",
+        "owner": "SenderAddr111111111111111111111111111111111",
+        "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "uiTokenAmount": {
+          "amount": "99000000",
+          "decimals": 6,
+          "uiAmount": 99.0,
+          "uiAmountString": "99.0"
+        }
+      }
+    ],
+    "logMessages": []
+  },
+  "transaction": {
+    "message": {
+      "accountKeys": [
+        {
+          "pubkey": "SenderAddr111111111111111111111111111111111",
+          "signer": true,
+          "writable": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "WatchedAddr1111111111111111111111111111111",
+          "signer": false,
+          "writable": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "11111111111111111111111111111111",
+          "signer": false,
+          "writable": false,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "WatchedUsdcAta11111111111111111111111111111",
+          "signer": false,
+          "writable": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "SenderUsdcAta111111111111111111111111111111",
+          "signer": false,
+          "writable": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "SomeRouterProgram11111111111111111111111111",
+          "signer": false,
+          "writable": false,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+          "signer": false,
+          "writable": false,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+          "signer": false,
+          "writable": false,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "WatchedUsdtAta11111111111111111111111111111",
+          "signer": false,
+          "writable": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "SenderUsdtAta111111111111111111111111111111",
+          "signer": false,
+          "writable": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "WatchedFakeAta11111111111111111111111111111",
+          "signer": false,
+          "writable": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "SenderFakeAta111111111111111111111111111111",
+          "signer": false,
+          "writable": true,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "ComputeBudget111111111111111111111111111111",
+          "signer": false,
+          "writable": false,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+          "signer": false,
+          "writable": false,
+          "source": "transaction"
+        },
+        {
+          "pubkey": "OtherAddr11111111111111111111111111111111111",
+          "signer": false,
+          "writable": true,
+          "source": "transaction"
+        }
+      ],
+      "instructions": [
+        {
+          "accounts": [],
+          "data": "JC3gyu",
+          "programId": "ComputeBudget111111111111111111111111111111",
+          "stackHeight": null
+        },
+        {
+          "accounts": [],
+          "data": "3vGhvZn9zGuM",
+          "programId": "ComputeBudget111111111111111111111111111111",
+          "stackHeight": null
+        },
+        {
+          "program": "system",
+          "programId": "11111111111111111111111111111111",
+          "parsed": {
+            "type": "transfer",
+            "info": {
+              "source": "SenderAddr111111111111111111111111111111111",
+              "destination": "WatchedAddr1111111111111111111111111111111",
+              "lamports": 250000000
+            }
+          },
+          "stackHeight": null
+        },
+        {
+          "program": "spl-associated-token-account",
+          "programId": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+          "parsed": {
+            "type": "create",
+            "info": {
+              "account": "WatchedUsdcAta11111111111111111111111111111",
+              "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+              "source": "SenderAddr111111111111111111111111111111111",
+              "systemProgram": "11111111111111111111111111111111",
+              "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+              "wallet": "WatchedAddr1111111111111111111111111111111"
+            }
+          },
+          "stackHeight": null
+        },
+        {
+          "program": "spl-token",
+          "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+          "parsed": {
+            "type": "transferChecked",
+            "info": {
+              "authority": "SenderAddr111111111111111111111111111111111",
+              "destination": "WatchedUsdcAta11111111111111111111111111111",
+              "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+              "source": "SenderUsdcAta111111111111111111111111111111",
+              "tokenAmount": {
+                "amount": "7000000",
+                "decimals": 6,
+                "uiAmount": 7.0,
+                "uiAmountString": "7"
+              }
+            }
+          },
+          "stackHeight": null
+        },
+        {
+          "programId": "SomeRouterProgram11111111111111111111111111",
+          "accounts": [
+            "SenderAddr111111111111111111111111111111111",
+            "WatchedAddr1111111111111111111111111111111",
+            "WatchedUsdtAta11111111111111111111111111111",
+            "SenderUsdtAta111111111111111111111111111111",
+            "WatchedFakeAta11111111111111111111111111111",
+            "SenderFakeAta111111111111111111111111111111",
+            "OtherAddr11111111111111111111111111111111111",
+            "11111111111111111111111111111111",
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          ],
+          "data": "3Bxs4h24hBtQy9rw",
+          "stackHeight": null
+        }
+      ],
+      "recentBlockhash": "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N"
+    },
+    "signatures": [
+      "5rpcFixtureSig1111111111111111111111111111111111111111111111111111111111111111111111"
+    ]
+  }
+}

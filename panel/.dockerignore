@@ -1,0 +1,10 @@
+# Applies only when panel/ itself is the build context. panel/Dockerfile is built from the repo
+# root, so the root .dockerignore must exclude the same paths there (panel/node_modules,
+# panel/dist, panel/web/node_modules, panel/web/dist, indexers/*/target, …).
+node_modules
+dist
+web/node_modules
+web/dist
+*.db
+*.db-wal
+*.db-shm

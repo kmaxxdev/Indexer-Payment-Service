@@ -1,0 +1,7 @@
+**/node_modules
+**/dist
+**/target
+**/*.db
+**/.env
+.git
+panel/web/mock

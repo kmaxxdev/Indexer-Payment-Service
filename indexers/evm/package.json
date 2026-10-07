@@ -1,0 +1,14 @@
+{
+  "name": "@indexer-hub/evm-indexer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "EVM deposit indexer (Rust) for Ethereum and BNB Smart Chain: one binary, one instance per chain (EVM_CHAIN), same /watch registry + stream contract as tron-indexer.",
+  "scripts": {
+    "dev": "cargo run",
+    "dev:ethereum": "EVM_CHAIN=ethereum cargo run",
+    "dev:bsc": "EVM_CHAIN=bsc cargo run",
+    "build": "cargo build --release",
+    "test": "cargo test",
+    "clean": "cargo clean"
+  }
+}

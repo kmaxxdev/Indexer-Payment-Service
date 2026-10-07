@@ -1,0 +1,33 @@
+{
+  "accounts": [
+    {
+      "address": "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
+      "balance": 1071021371461,
+      "code": "<trimmed>",
+      "data": "<trimmed>",
+      "last_transaction_lt": 106674193000009,
+      "last_transaction_hash": "458e2b31cffac62269ac0aee9c9582a2e6ded71d7ca25d02359504038837e406",
+      "status": "active",
+      "storage": {
+        "used_cells": 29,
+        "used_bits": 12090,
+        "used_public_cells": 0,
+        "last_paid": 1790687176,
+        "due_payment": 0
+      }
+    },
+    {
+      "address": "0:7b95d8830c0224cbba6f63fb5eb14800eab92871aad577d3dc9383a26d907d5c",
+      "balance": 0,
+      "last_transaction_lt": 0,
+      "status": "nonexist",
+      "storage": {
+        "used_cells": 0,
+        "used_bits": 0,
+        "used_public_cells": 0,
+        "last_paid": 0,
+        "due_payment": 0
+      }
+    }
+  ]
+}

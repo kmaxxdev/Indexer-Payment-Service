@@ -1,0 +1,102 @@
+[
+  {
+    "description": "SenderAddr transferred 1.5 SOL and 12.5 USDC to WatchedAddr.",
+    "type": "TRANSFER",
+    "source": "SYSTEM_PROGRAM",
+    "fee": 5000,
+    "feePayer": "SenderAddr111111111111111111111111111111111",
+    "signature": "5fixtureSig111111111111111111111111111111111111111111111111111111111111111111111111111",
+    "slot": 250000000,
+    "timestamp": 1700000000,
+    "transactionError": null,
+    "nativeTransfers": [
+      {
+        "fromUserAccount": "SenderAddr111111111111111111111111111111111",
+        "toUserAccount": "WatchedAddr1111111111111111111111111111111",
+        "amount": 1500000000
+      }
+    ],
+    "tokenTransfers": [
+      {
+        "fromUserAccount": "SenderAddr111111111111111111111111111111111",
+        "toUserAccount": "WatchedAddr1111111111111111111111111111111",
+        "fromTokenAccount": "SrcAta",
+        "toTokenAccount": "DstAta",
+        "tokenAmount": 12.5,
+        "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+        "tokenStandard": "Fungible"
+      },
+      {
+        "fromUserAccount": "SenderAddr111111111111111111111111111111111",
+        "toUserAccount": "WatchedAddr1111111111111111111111111111111",
+        "fromTokenAccount": "SrcAta2",
+        "toTokenAccount": "DstAta2",
+        "tokenAmount": 999,
+        "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        "tokenStandard": "Fungible"
+      }
+    ],
+    "accountData": [],
+    "instructions": [],
+    "events": {}
+  },
+  {
+    "type": "TRANSFER",
+    "signature": "5fixtureSig111111111111111111111111111111111111111111111111111111111111111111111111112",
+    "slot": 250000001,
+    "timestamp": 1700000010,
+    "transactionError": null,
+    "nativeTransfers": [
+      {
+        "fromUserAccount": "SenderAddr111111111111111111111111111111111",
+        "toUserAccount": "WatchedAddr1111111111111111111111111111111",
+        "amount": 20000
+      }
+    ],
+    "tokenTransfers": []
+  },
+  {
+    "type": "TRANSFER",
+    "signature": "5fixtureSig111111111111111111111111111111111111111111111111111111111111111111111111113",
+    "slot": 250000002,
+    "timestamp": 1700000020,
+    "transactionError": {
+      "InstructionError": [
+        0,
+        "Custom"
+      ]
+    },
+    "nativeTransfers": [
+      {
+        "fromUserAccount": "SenderAddr111111111111111111111111111111111",
+        "toUserAccount": "WatchedAddr1111111111111111111111111111111",
+        "amount": 1000000
+      }
+    ],
+    "tokenTransfers": []
+  },
+  {
+    "type": "SWAP",
+    "signature": "5fixtureSig111111111111111111111111111111111111111111111111111111111111111111111111111",
+    "slot": 250000000,
+    "timestamp": 1700000000,
+    "transactionError": null,
+    "nativeTransfers": [],
+    "tokenTransfers": []
+  },
+  {
+    "type": "TRANSFER",
+    "signature": "5fixtureSig0000-not-base58",
+    "slot": 250000003,
+    "transactionError": null,
+    "tokenTransfers": [
+      {
+        "fromUserAccount": "SenderAddr111111111111111111111111111111111",
+        "toUserAccount": "WatchedAddr1111111111111111111111111111111",
+        "tokenAmount": "100",
+        "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        "tokenStandard": "Fungible"
+      }
+    ]
+  }
+]

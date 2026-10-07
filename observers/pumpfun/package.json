@@ -1,0 +1,10 @@
+{
+  "name": "@indexer-hub/pumpfun-observer",
+  "version": "3.1.0",
+  "scripts": {
+    "dev:dex": "go run ./cmd/observer-dex/main.go",
+    "dev:wallets": "go run ./cmd/observer-wallets/main.go",
+    "build": "go build -o bin/observer-dex ./cmd/observer-dex/main.go && go build -o bin/observer-wallets ./cmd/observer-wallets/main.go",
+    "clean": "rimraf bin"
+  }
+}

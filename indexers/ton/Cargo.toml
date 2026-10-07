@@ -1,0 +1,28 @@
+[package]
+name = "ton-indexer"
+version = "0.1.0"
+edition = "2021"
+description = "TON deposit indexer — tonapi realtime webhooks (batched subscriptions) + a rate-limited events backfill, watched-address registry, emits `ton:deposits:<tenant>` in the tron-indexer stream shape."
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = [] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "streams"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
+base64 = "0.22"
+hex = "0.4"
+subtle = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

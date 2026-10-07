@@ -1,0 +1,391 @@
+# indexer-hub: every chain indexer, the TRON node, the pump.fun observer, the edge router and the
+# control panel in ONE stack (one Coolify resource: Docker Compose, this file, base directory /).
+# docs/PLAN.md has the architecture; README.md the Coolify setup and the migration.
+#
+# Coolify domains: panel → panel:8080 (hub.<domain>), edge → edge:8080 (node.<domain>, hooks.<domain>,
+# anything else routed in the panel). Nothing else is public.
+#
+# Published on the host's private address (HUB_BIND_IP, 10.0.5.1) for the projects that consume the
+# hub (their api/payments/wallet): every indexer's API and every indexer's Dragonfly (the deposit
+# streams). Same ports as the separate resources they replace, so stop those first (README).
+#
+# Env: the values here are the DEFAULTS. The panel adds modes and overrides on top (hub/with-config.sh)
+# and switches components on/off; HUB_DISABLED here is only the default state.
+
+name: indexer-hub
+
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+  networks: [hub]
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp"]
+
+x-dragonfly: &dragonfly
+  <<: *common
+  image: docker.dragonflydb.io/dragonflydb/dragonfly:v1.34.2
+  # Not a cache: the deposit streams, the seen markers and the cursors live here. Snapshot every
+  # 5 min, the newest snapshot loads on boot. Never --cache_mode (it evicts keys).
+  command:
+    - --requirepass=${HUB_DRAGONFLY_PASSWORD:?set HUB_DRAGONFLY_PASSWORD}
+    - --maxmemory=${HUB_DRAGONFLY_MAXMEMORY:-1gb}
+    - --proactor_threads=2
+    - --dir=/data
+    - --dbfilename=dump
+    - --snapshot_cron=*/5 * * * *
+  ulimits:
+    memlock: -1
+  healthcheck:
+    test: ["CMD-SHELL", "redis-cli -p 6379 -a \"$$DRAGONFLY_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+    interval: 5s
+    timeout: 3s
+    retries: 20
+
+services:
+  # ── control plane ──────────────────────────────────────────────────────────────────────────────
+  panel:
+    <<: *common
+    build: { context: ., dockerfile: panel/Dockerfile }
+    # root: it drives Docker through the socket (root-equivalent on the host: only the panel has it,
+    # and the panel only acts on containers of THIS compose project).
+    user: "0:0"
+    environment:
+      HUB_MASTER_KEY: ${HUB_MASTER_KEY:?set HUB_MASTER_KEY (openssl rand -hex 32, never change it, it decrypts the stored secrets)}
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_PROJECT: ${HUB_PROJECT:-}
+      HUB_NODE_HOST: ${HUB_NODE_HOST:-}
+      HUB_HOOKS_HOST: ${HUB_HOOKS_HOST:-}
+      NODE_TOKEN: ${NODE_TOKEN:-}
+      HUB_INSECURE_COOKIE: ${HUB_INSECURE_COOKIE:-0}
+      # CIDRs whose X-Forwarded-For is believed (Coolify's Traefik); default: the private ranges
+      HUB_TRUSTED_PROXIES: ${HUB_TRUSTED_PROXIES:-}
+    volumes:
+      - panel_data:/data
+      - edge_admin:/run/edge
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  edge:
+    <<: *common
+    build: { context: ., dockerfile: edge/Dockerfile }
+    volumes:
+      - edge_admin:/run/edge
+      - edge_config:/config
+
+  # ── TRON ───────────────────────────────────────────────────────────────────────────────────────
+  tron-node:
+    <<: *common
+    build: { context: ., dockerfile: nodes/tron/node.Dockerfile }
+    command:
+      - "-jvm"
+      - "{-Xms${JAVA_TRON_HEAP:-12g} -Xmx${JAVA_TRON_HEAP:-12g}}"
+      - "-c"
+      - "/snapshot/config.conf"
+      - "-d"
+      - "/snapshot/output-directory"
+      - "--log-config"
+      - "/node/logback.xml"
+    environment:
+      HUB_COMPONENT: tron-node
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${TRON_NODE_DISABLED:-0}
+      SNAPSHOT_URL: ${SNAPSHOT_URL:-}
+      SNAPSHOT_BASE: ${SNAPSHOT_BASE:-http://34.143.247.77}
+      CONFIG_URL: ${CONFIG_URL:-https://raw.githubusercontent.com/tronprotocol/tron-deployment/master/main_net_config.conf}
+      P2P_PORT: ${P2P_PORT:-20018}
+      NODE_HTTP_QPS: ${NODE_HTTP_QPS:-10000}
+      PRUNE_AT_GB: ${PRUNE_AT_GB:-0}
+      PRUNE_HOUR: ${PRUNE_HOUR:-3}
+      PRUNE_MIN_FREE_GB: ${PRUNE_MIN_FREE_GB:-200}
+      PRUNE_HEAP: ${PRUNE_HEAP:-8g}
+      PRUNE_SYNC_TIMEOUT_S: ${PRUNE_SYNC_TIMEOUT_S:-3600}
+    volumes:
+      # The same host directory the node used before (Coolify ignores ${VARS} in volume paths, so the
+      # default below is what counts on Coolify): the database is reused, nothing is re-downloaded.
+      - "${NODE_DATA_DIR:-/data/tron-node}:/snapshot"
+    ports:
+      - "${P2P_PORT:-20018}:${P2P_PORT:-20018}/tcp"
+      - "${P2P_PORT:-20018}:${P2P_PORT:-20018}/udp"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-X", "POST", "http://127.0.0.1:8090/wallet/getnowblock", "-o", "/dev/null"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 3600s
+
+  tron-dragonfly:
+    <<: *dragonfly
+    volumes: [tron_dragonfly:/data]
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${TRON_DRAGONFLY_PUBLISH_PORT:-20011}:6379"]
+    environment:
+      DRAGONFLY_PASSWORD: ${HUB_DRAGONFLY_PASSWORD:?set HUB_DRAGONFLY_PASSWORD}
+
+  tron-indexer:
+    <<: [*common, *hardened]
+    build: { context: ., dockerfile: indexers/tron/Dockerfile }
+    environment:
+      HUB_COMPONENT: tron-indexer
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${TRON_INDEXER_DISABLED:-0}
+      INDEXER_PORT: "21040"
+      DRAGONFLY_URL: redis://:${HUB_DRAGONFLY_PASSWORD}@tron-dragonfly:6379
+      INDEXER_ADMIN_TOKEN: ${TRON_INDEXER_ADMIN_TOKEN:?set TRON_INDEXER_ADMIN_TOKEN}
+      # own node by default (mode "own" in the panel); TronGrid or another node via the panel
+      TRON_HTTP_ENDPOINTS: ${TRON_HTTP_ENDPOINTS:-http://tron-node:8090}
+      TRON_API_KEY: ${TRON_API_KEY:-}
+      TRON_NODE_TOKEN: ${TRON_NODE_TOKEN:-}
+      TRON_MAX_QPS: ${TRON_MAX_QPS:-50}
+      TRON_CONFIRMATIONS: ${TRON_CONFIRMATIONS:-20}
+      INDEXER_RELOAD_INTERVAL_MS: ${TRON_INDEXER_RELOAD_INTERVAL_MS:-60000}
+      INDEXER_BACKFILL_BLOCKS: ${TRON_INDEXER_BACKFILL_BLOCKS:-1500}
+      TENANT_IDS: ${TRON_TENANT_IDS:-}
+      TENANT_0_NAME: ${TRON_TENANT_0_NAME:-}
+      TENANT_0_DATABASE_URL: ${TRON_TENANT_0_DATABASE_URL:-}
+      TENANT_0_SQL: ${TRON_TENANT_0_SQL:-}
+      TENANT_0_STREAM: ${TRON_TENANT_0_STREAM:-}
+      TENANT_1_NAME: ${TRON_TENANT_1_NAME:-}
+      TENANT_1_DATABASE_URL: ${TRON_TENANT_1_DATABASE_URL:-}
+      TENANT_1_SQL: ${TRON_TENANT_1_SQL:-}
+      TENANT_1_STREAM: ${TRON_TENANT_1_STREAM:-}
+      TENANT_2_NAME: ${TRON_TENANT_2_NAME:-}
+      TENANT_2_DATABASE_URL: ${TRON_TENANT_2_DATABASE_URL:-}
+      TENANT_2_SQL: ${TRON_TENANT_2_SQL:-}
+      TENANT_2_STREAM: ${TRON_TENANT_2_STREAM:-}
+      RUST_LOG: ${RUST_LOG:-info}
+      NO_COLOR: "1"
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${TRON_INDEXER_PUBLISH_PORT:-20040}:21040"]
+    depends_on:
+      tron-dragonfly: { condition: service_healthy }
+
+  # ── Solana ─────────────────────────────────────────────────────────────────────────────────────
+  sol-dragonfly:
+    <<: *dragonfly
+    volumes: [sol_dragonfly:/data]
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${SOL_DRAGONFLY_PUBLISH_PORT:-21641}:6379"]
+    environment:
+      DRAGONFLY_PASSWORD: ${HUB_DRAGONFLY_PASSWORD:?set HUB_DRAGONFLY_PASSWORD}
+
+  sol-indexer:
+    <<: [*common, *hardened]
+    build: { context: ., dockerfile: indexers/sol/Dockerfile }
+    environment:
+      HUB_COMPONENT: sol-indexer
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${SOL_INDEXER_DISABLED:-0}
+      SOL_INDEXER_PORT: "21041"
+      DRAGONFLY_URL: redis://:${HUB_DRAGONFLY_PASSWORD}@sol-dragonfly:6379
+      INDEXER_ADMIN_TOKEN: ${SOL_INDEXER_ADMIN_TOKEN:?set SOL_INDEXER_ADMIN_TOKEN}
+      HELIUS_API_KEY: ${HELIUS_API_KEY:-}
+      HELIUS_RPC_URL: ${HELIUS_RPC_URL:-}
+      # public receiver: https://<HUB_HOOKS_HOST>/sol/helius (edge route /sol/ → sol-indexer)
+      HELIUS_WEBHOOK_URL: ${HELIUS_WEBHOOK_URL:-}
+      HELIUS_WEBHOOK_SECRET: ${HELIUS_WEBHOOK_SECRET:-}
+      HELIUS_WEBHOOK_MIN_INTERVAL_MS: ${HELIUS_WEBHOOK_MIN_INTERVAL_MS:-300000}
+      HELIUS_WEBHOOK_MAX: ${HELIUS_WEBHOOK_MAX:-45}
+      HELIUS_WEBHOOK_SHARD_SIZE: ${HELIUS_WEBHOOK_SHARD_SIZE:-95000}
+      INDEXER_RELOAD_INTERVAL_MS: ${SOL_INDEXER_RELOAD_INTERVAL_MS:-600000}
+      INDEXER_BACKFILL_INTERVAL_MS: ${SOL_INDEXER_BACKFILL_INTERVAL_MS:-300000}
+      SOL_INDEXER_BACKFILL_RECENT_HOURS: ${SOL_INDEXER_BACKFILL_RECENT_HOURS:-24}
+      SOL_INDEXER_BACKFILL_MAX_ADDRESSES: ${SOL_INDEXER_BACKFILL_MAX_ADDRESSES:-500}
+      SOL_INDEXER_BACKFILL_SWEEP_ADDRESSES: ${SOL_INDEXER_BACKFILL_SWEEP_ADDRESSES:-100}
+      TENANT_IDS: ${SOL_TENANT_IDS:-}
+      TENANT_0_NAME: ${SOL_TENANT_0_NAME:-}
+      TENANT_0_DATABASE_URL: ${SOL_TENANT_0_DATABASE_URL:-}
+      TENANT_0_SQL: ${SOL_TENANT_0_SQL:-}
+      TENANT_0_STREAM: ${SOL_TENANT_0_STREAM:-}
+      TENANT_1_NAME: ${SOL_TENANT_1_NAME:-}
+      TENANT_1_DATABASE_URL: ${SOL_TENANT_1_DATABASE_URL:-}
+      TENANT_1_SQL: ${SOL_TENANT_1_SQL:-}
+      TENANT_1_STREAM: ${SOL_TENANT_1_STREAM:-}
+      TENANT_2_NAME: ${SOL_TENANT_2_NAME:-}
+      TENANT_2_DATABASE_URL: ${SOL_TENANT_2_DATABASE_URL:-}
+      TENANT_2_SQL: ${SOL_TENANT_2_SQL:-}
+      TENANT_2_STREAM: ${SOL_TENANT_2_STREAM:-}
+      RUST_LOG: ${RUST_LOG:-info}
+      NO_COLOR: "1"
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${SOL_INDEXER_PUBLISH_PORT:-21041}:21041"]
+    depends_on:
+      sol-dragonfly: { condition: service_healthy }
+
+  # ── TON ────────────────────────────────────────────────────────────────────────────────────────
+  ton-dragonfly:
+    <<: *dragonfly
+    volumes: [ton_dragonfly:/data]
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${TON_DRAGONFLY_PUBLISH_PORT:-21642}:6379"]
+    environment:
+      DRAGONFLY_PASSWORD: ${HUB_DRAGONFLY_PASSWORD:?set HUB_DRAGONFLY_PASSWORD}
+
+  ton-indexer:
+    <<: [*common, *hardened]
+    build: { context: ., dockerfile: indexers/ton/Dockerfile }
+    environment:
+      HUB_COMPONENT: ton-indexer
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${TON_INDEXER_DISABLED:-0}
+      TON_INDEXER_PORT: "21042"
+      DRAGONFLY_URL: redis://:${HUB_DRAGONFLY_PASSWORD}@ton-dragonfly:6379
+      INDEXER_ADMIN_TOKEN: ${TON_INDEXER_ADMIN_TOKEN:?set TON_INDEXER_ADMIN_TOKEN}
+      TONAPI_KEY: ${TONAPI_KEY:-}
+      TONAPI_BASE: ${TONAPI_BASE:-https://tonapi.io}
+      # public receiver: https://<HUB_HOOKS_HOST>/ton/tonapi (edge route /ton/ → ton-indexer)
+      TONAPI_WEBHOOK_URL: ${TONAPI_WEBHOOK_URL:-}
+      TONAPI_WEBHOOK_SECRET: ${TONAPI_WEBHOOK_SECRET:-}
+      TONAPI_RPS: ${TONAPI_RPS:-1}
+      TONAPI_SUBSCRIBE_MIN_INTERVAL_MS: ${TONAPI_SUBSCRIBE_MIN_INTERVAL_MS:-300000}
+      TON_INDEXER_RELOAD_INTERVAL_MS: ${TON_INDEXER_RELOAD_INTERVAL_MS:-3600000}
+      INDEXER_BACKFILL_INTERVAL_MS: ${TON_INDEXER_BACKFILL_INTERVAL_MS:-300000}
+      TON_INDEXER_BACKFILL_RECENT_HOURS: ${TON_INDEXER_BACKFILL_RECENT_HOURS:-24}
+      TENANT_IDS: ${TON_TENANT_IDS:-}
+      TENANT_0_NAME: ${TON_TENANT_0_NAME:-}
+      TENANT_0_DATABASE_URL: ${TON_TENANT_0_DATABASE_URL:-}
+      TENANT_0_SQL: ${TON_TENANT_0_SQL:-}
+      TENANT_0_STREAM: ${TON_TENANT_0_STREAM:-}
+      TENANT_1_NAME: ${TON_TENANT_1_NAME:-}
+      TENANT_1_DATABASE_URL: ${TON_TENANT_1_DATABASE_URL:-}
+      TENANT_1_SQL: ${TON_TENANT_1_SQL:-}
+      TENANT_1_STREAM: ${TON_TENANT_1_STREAM:-}
+      TENANT_2_NAME: ${TON_TENANT_2_NAME:-}
+      TENANT_2_DATABASE_URL: ${TON_TENANT_2_DATABASE_URL:-}
+      TENANT_2_SQL: ${TON_TENANT_2_SQL:-}
+      TENANT_2_STREAM: ${TON_TENANT_2_STREAM:-}
+      RUST_LOG: ${RUST_LOG:-info}
+      NO_COLOR: "1"
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${TON_INDEXER_PUBLISH_PORT:-21042}:21042"]
+    depends_on:
+      ton-dragonfly: { condition: service_healthy }
+
+  # ── Ethereum ─────────────────────────────────────────────────────────────────────────────────
+  ethereum-dragonfly:
+    <<: *dragonfly
+    volumes: [ethereum_dragonfly:/data]
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${ETHEREUM_DRAGONFLY_PUBLISH_PORT:-21643}:6379"]
+    environment:
+      DRAGONFLY_PASSWORD: ${HUB_DRAGONFLY_PASSWORD:?set HUB_DRAGONFLY_PASSWORD}
+
+  ethereum-indexer:
+    <<: [*common, *hardened]
+    build: { context: ., dockerfile: indexers/evm/Dockerfile }
+    environment:
+      HUB_COMPONENT: ethereum-indexer
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${ETHEREUM_INDEXER_DISABLED:-0}
+      EVM_CHAIN: ethereum
+      # QuickNode first (the key sits in the path, never logged), failover after; mode in the panel
+      EVM_RPC_URLS: ${ETHEREUM_RPC_URLS:-}
+      EVM_FINALITY: ${ETHEREUM_FINALITY:-finalized}
+      EVM_NATIVE: ${ETHEREUM_NATIVE:-true}
+      EVM_POLL_MS: ${ETHEREUM_POLL_MS:-12000}
+      EVM_RECENT_BLOCKS: ${ETHEREUM_RECENT_BLOCKS:-600}
+      DRAGONFLY_URL: redis://:${HUB_DRAGONFLY_PASSWORD}@ethereum-dragonfly:6379
+      INDEXER_ADMIN_TOKEN: ${ETHEREUM_INDEXER_ADMIN_TOKEN:?set ETHEREUM_INDEXER_ADMIN_TOKEN}
+      INDEXER_RELOAD_INTERVAL_MS: ${ETHEREUM_INDEXER_RELOAD_INTERVAL_MS:-3600000}
+      TENANT_IDS: ${ETHEREUM_TENANT_IDS:-}
+      TENANT_0_NAME: ${ETHEREUM_TENANT_0_NAME:-}
+      TENANT_0_DATABASE_URL: ${ETHEREUM_TENANT_0_DATABASE_URL:-}
+      TENANT_0_SQL: ${ETHEREUM_TENANT_0_SQL:-}
+      TENANT_0_STREAM: ${ETHEREUM_TENANT_0_STREAM:-}
+      TENANT_1_NAME: ${ETHEREUM_TENANT_1_NAME:-}
+      TENANT_1_DATABASE_URL: ${ETHEREUM_TENANT_1_DATABASE_URL:-}
+      TENANT_1_SQL: ${ETHEREUM_TENANT_1_SQL:-}
+      TENANT_1_STREAM: ${ETHEREUM_TENANT_1_STREAM:-}
+      TENANT_2_NAME: ${ETHEREUM_TENANT_2_NAME:-}
+      TENANT_2_DATABASE_URL: ${ETHEREUM_TENANT_2_DATABASE_URL:-}
+      TENANT_2_SQL: ${ETHEREUM_TENANT_2_SQL:-}
+      TENANT_2_STREAM: ${ETHEREUM_TENANT_2_STREAM:-}
+      RUST_LOG: ${RUST_LOG:-info}
+      NO_COLOR: "1"
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${ETHEREUM_INDEXER_PUBLISH_PORT:-21043}:21043"]
+    depends_on:
+      ethereum-dragonfly: { condition: service_healthy }
+
+  # ── BNB Smart Chain ─────────────────────────────────────────────────────────────────────────────────
+  bsc-dragonfly:
+    <<: *dragonfly
+    volumes: [bsc_dragonfly:/data]
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${BSC_DRAGONFLY_PUBLISH_PORT:-21644}:6379"]
+    environment:
+      DRAGONFLY_PASSWORD: ${HUB_DRAGONFLY_PASSWORD:?set HUB_DRAGONFLY_PASSWORD}
+
+  bsc-indexer:
+    <<: [*common, *hardened]
+    build: { context: ., dockerfile: indexers/evm/Dockerfile }
+    environment:
+      HUB_COMPONENT: bsc-indexer
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${BSC_INDEXER_DISABLED:-0}
+      EVM_CHAIN: bsc
+      # QuickNode first (the key sits in the path, never logged), failover after; mode in the panel
+      EVM_RPC_URLS: ${BSC_RPC_URLS:-}
+      EVM_FINALITY: ${BSC_FINALITY:-finalized}
+      EVM_NATIVE: ${BSC_NATIVE:-true}
+      EVM_POLL_MS: ${BSC_POLL_MS:-15000}
+      EVM_RECENT_BLOCKS: ${BSC_RECENT_BLOCKS:-8000}
+      # balances = the cheap native-BNB mode (balance scan of the watched addresses), see indexers/evm/README.md
+      EVM_NATIVE_MODE: ${BSC_NATIVE_MODE:-balances}
+      EVM_BALANCE_SCAN_SECS: ${BSC_BALANCE_SCAN_SECS:-30}
+      DRAGONFLY_URL: redis://:${HUB_DRAGONFLY_PASSWORD}@bsc-dragonfly:6379
+      INDEXER_ADMIN_TOKEN: ${BSC_INDEXER_ADMIN_TOKEN:?set BSC_INDEXER_ADMIN_TOKEN}
+      INDEXER_RELOAD_INTERVAL_MS: ${BSC_INDEXER_RELOAD_INTERVAL_MS:-3600000}
+      TENANT_IDS: ${BSC_TENANT_IDS:-}
+      TENANT_0_NAME: ${BSC_TENANT_0_NAME:-}
+      TENANT_0_DATABASE_URL: ${BSC_TENANT_0_DATABASE_URL:-}
+      TENANT_0_SQL: ${BSC_TENANT_0_SQL:-}
+      TENANT_0_STREAM: ${BSC_TENANT_0_STREAM:-}
+      TENANT_1_NAME: ${BSC_TENANT_1_NAME:-}
+      TENANT_1_DATABASE_URL: ${BSC_TENANT_1_DATABASE_URL:-}
+      TENANT_1_SQL: ${BSC_TENANT_1_SQL:-}
+      TENANT_1_STREAM: ${BSC_TENANT_1_STREAM:-}
+      TENANT_2_NAME: ${BSC_TENANT_2_NAME:-}
+      TENANT_2_DATABASE_URL: ${BSC_TENANT_2_DATABASE_URL:-}
+      TENANT_2_SQL: ${BSC_TENANT_2_SQL:-}
+      TENANT_2_STREAM: ${BSC_TENANT_2_STREAM:-}
+      RUST_LOG: ${RUST_LOG:-info}
+      NO_COLOR: "1"
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${BSC_INDEXER_PUBLISH_PORT:-21044}:21044"]
+    depends_on:
+      bsc-dragonfly: { condition: service_healthy }
+
+  # ── pump.fun trades observer (ingest: the shared market-data plane) ────────────────────────────
+  # Writes ClickHouse + the bus Dragonfly of the falcon stack (their 10.0.5.1 ports). Off until
+  # configured (PUMPFUN_OBSERVER_DISABLED=0, or switch it on in the panel).
+  pumpfun-observer:
+    <<: [*common, *hardened]
+    build: { context: ., dockerfile: observers/pumpfun/Dockerfile }
+    environment:
+      HUB_COMPONENT: pumpfun-observer
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${PUMPFUN_OBSERVER_DISABLED:-1}
+      ENV: production
+      OBSERVER_MODE: ${OBSERVER_MODE:-ingest}
+      HELIUS_WS_URL: ${OBSERVER_HELIUS_WS_URL:-wss://mainnet.helius-rpc.com/?api-key=}
+      HELIUS_API_KEY: ${OBSERVER_HELIUS_API_KEY:-}
+      CLICKHOUSE_URL: ${OBSERVER_CLICKHOUSE_URL:-}
+      CLICKHOUSE_MIGRATION_URL: ${OBSERVER_CLICKHOUSE_MIGRATION_URL:-}
+      DRAGONFLY_URL: ${OBSERVER_DRAGONFLY_URL:-}
+      BUS_DRAGONFLY_URL: ${OBSERVER_BUS_DRAGONFLY_URL:-}
+      DATABASE_URL: ${OBSERVER_DATABASE_URL:-}
+      RABBIT_URL: ${OBSERVER_RABBIT_URL:-}
+      # the code reads FIREHOSE_MAXLEN / FIREHOSE_EVENTS_MAXLEN (not *_MAX_LEN)
+      FIREHOSE_MAXLEN: ${OBSERVER_FIREHOSE_MAXLEN:-5000000}
+      FIREHOSE_EVENTS_MAXLEN: ${OBSERVER_FIREHOSE_EVENTS_MAXLEN:-100000}
+      HEALTH_PORT: ":9090"
+      HEALTH_INTERNAL_TOKEN: ${OBSERVER_HEALTH_INTERNAL_TOKEN:-}
+    ports: ["${HUB_BIND_IP:-10.0.5.1}:${PUMPFUN_OBSERVER_PUBLISH_PORT:-11220}:9090"]
+
+volumes:
+  panel_data:
+  edge_admin:
+  edge_config:
+  tron_dragonfly:
+  sol_dragonfly:
+  ton_dragonfly:
+  ethereum_dragonfly:
+  bsc_dragonfly:
+
+networks:
+  hub:

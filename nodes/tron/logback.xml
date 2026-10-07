@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Minimal java-tron logging config that writes to STDOUT instead of a file, so the
+  node's INFO logs (block sync, peers, etc.) are visible via `docker logs` / Coolify.
+  Wired to FullNode via the log-config command-line flag (see compose command).
+
+  NOTE: keep this XML strictly valid. FullNode applies it with LoggerContext.reset()
+  then reconfigure; if Joran hits a fatal parse error the appenders are wiped and ALL
+  node logging dies silently — which previously masked the node exiting on boot. In
+  particular, a double hyphen is illegal INSIDE an XML comment, so never write the
+  raw flag name (hyphen hyphen log-config) in here.
+-->
+<configuration scan="false">
+  <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{0} %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <!-- Trim the very chattiest subsystems; everything else logs at INFO. -->
+  <logger name="net.devh" level="WARN"/>
+  <logger name="io.grpc" level="WARN"/>
+  <logger name="org.eclipse.jetty" level="WARN"/>
+  <!-- LevelDB compaction logs ~3200 lines/110s at INFO (continuous storage-row/account compaction),
+       ~90% of the node's log volume, burning disk I/O on the shared data disk. WARN silences the
+       compaction firehose while keeping block-sync + peer visibility (left at INFO on purpose). -->
+  <logger name="leveldb" level="WARN"/>
+
+  <root level="INFO">
+    <appender-ref ref="STDOUT"/>
+  </root>
+</configuration>

@@ -1,0 +1,12 @@
+{
+  "name": "@indexer-hub/sol-indexer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Solana deposit indexer (Rust): Helius webhooks + RPC backfill, same /watch registry + stream contract as tron-indexer.",
+  "scripts": {
+    "dev": "cargo run",
+    "build": "cargo build --release",
+    "test": "cargo test",
+    "clean": "cargo clean"
+  }
+}

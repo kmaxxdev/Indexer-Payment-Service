@@ -1,0 +1,12 @@
+{
+  "name": "@indexer-hub/ton-indexer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TON deposit indexer (Rust): tonapi webhooks + events backfill, same /watch registry + stream contract as tron-indexer.",
+  "scripts": {
+    "dev": "cargo run",
+    "build": "cargo build --release",
+    "test": "cargo test",
+    "clean": "cargo clean"
+  }
+}

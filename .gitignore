@@ -1,0 +1,6 @@
+.env
+target/
+node_modules/
+dist/
+observers/pumpfun/bin/
+*.log

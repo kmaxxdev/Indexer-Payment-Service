@@ -1,0 +1,12 @@
+{
+  "name": "@indexer-hub/tron-indexer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone multi-tenant TRON deposit indexer (Rust). Copied as-is from meridian/polaris; app-zenith is tenant `appzenith`.",
+  "scripts": {
+    "dev": "sh -c 'set -a; [ -f ../../.env ] && . ../../.env; set +a; exec cargo run'",
+    "build": "cargo build --release",
+    "test": "cargo test",
+    "clean": "cargo clean"
+  }
+}

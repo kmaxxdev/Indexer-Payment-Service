@@ -1,0 +1,13 @@
+{
+  "success": true,
+  "exit_code": 0,
+  "stack": [
+    {
+      "type": "cell",
+      "cell": "b5ee9c720101010100240000438004c4d9e616e057bbdb08bdf9107df48a053feb3bdfb59899cf71614b2cdaea0050"
+    }
+  ],
+  "decoded": {
+    "jetton_wallet_address": "0:2626cf30b702bdded845efc883efa45029ff59defdacc4ce7b8b0a5966d75002"
+  }
+}
