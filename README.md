@@ -81,65 +81,80 @@ Accounts for the panel exist only through the CLI in the panel container (Coolif
 
 ## Moving from the separate resources (prod-host)
 
-The hub replaces the separate resources now running:
-- `tron-lite-node` + `node-gateway`;
-- `tron-indexer`;
-- `solana-wallet-indexer`, `ton-wallet-indexer`;
-- their Dragonflies `solana-dragonfly`, `ton-dragonfly` and `dragonfly-for-tron-node`, plus the TRON
-  indexer's own Dragonfly if it has one.
+The hub replaces these Coolify resources on prod-host (checked 2026-10-11):
+- `tron-lite-node` (`tron-node` + `node-gateway`, domain `tron-node.example.net`, P2P 20018, data `/data/tron-node`);
+- `tron-indexer` (`10.0.5.1:20040`, domain `tron-indexer.example.net`, tenants meridian=0, polaris=1, zenith=2)
+  and its `dragonfly-for-tron-node` (`:3154`);
+- `solana-wallet-indexer` (`:21041`) + `solana-dragonfly` (`:17115`), `ton-wallet-indexer` (`:21042`) +
+  `ton-dragonfly` (`:17125`), zenith only, webhooks on `hooks.app-zenith.example`.
 
-The node's data directory and the indexer ports are the same, so the old resources must stop before the
-hub starts.
+No EVM indexer runs there yet. Keeping the two old domains on the edge (`HUB_NODE_HOST`, `HUB_HOOKS_HOST`)
+means the wallets and the Helius / tonapi webhooks need no change; the indexers adopt the existing
+webhooks because the URL is the same.
 
-1. **Deploy the hub with the node and indexers off.** Set `TRON_NODE_DISABLED=1` and every
-   `*_INDEXER_DISABLED=1` in the env. The panel and Dragonfly start.
-2. **Import the projects with their CURRENT tenant ids.** The SOL `seen` markers depend on them, and
-   the DB URL is read from an env var so it is never typed into the shell:
+### A. Before the window (nothing in production changes)
+1. Create the Coolify resource (see Coolify above). Four ports are still held by the old resources, so
+   deploy with temporary ones:
+   `TRON_INDEXER_PUBLISH_PORT=30040`, `SOL_INDEXER_PUBLISH_PORT=31041`, `TON_INDEXER_PUBLISH_PORT=31042`,
+   `P2P_PORT=30018`, `PUMPFUN_OBSERVER_PUBLISH_PORT=31220`.
+   Switch everything off: `TRON_NODE_DISABLED=1` and every `*_INDEXER_DISABLED=1`.
+   Domain: only `edge` → `https://hub.<domain>:8080`.
+2. Copy from the old resources: `NODE_TOKEN` (the gateway's, so the wallets keep theirs), `HELIUS_API_KEY`,
+   `HELIUS_RPC_URL`, `HELIUS_WEBHOOK_SECRET`, `HELIUS_WEBHOOK_URL=https://hooks.app-zenith.example/sol/helius`,
+   `TONAPI_KEY`, `TONAPI_WEBHOOK_SECRET`, `TONAPI_WEBHOOK_URL=https://hooks.app-zenith.example/ton/tonapi`,
+   `TONAPI_RPS=10`. Optional: `ETHEREUM_RPC_URLS`, `BSC_RPC_URLS` (public RPCs otherwise).
+3. Deploy. In the `panel` terminal: `hub user add <login>`; log in at `https://hub.<domain>`.
+4. Import the projects with their current tenant ids (DB URLs as in the old tron-indexer's env):
    ```
-   MERIDIAN_DB='postgres://…' hub project import meridian --chain tron:0 --db-url-env MERIDIAN_DB
-   POLARIS_DB='postgres://…'  hub project import polaris  --chain tron:1 --db-url-env POLARIS_DB
-   ZENITH_DB='postgres://…'   hub project import zenith   --chain tron:2 --chain solana:0 --chain ton:0 --db-url-env ZENITH_DB
+   MERIDIAN_DB='postgres://…/meridian_db' hub project import meridian --chain tron:0 --db-url-env MERIDIAN_DB
+   POLARIS_DB='postgres://…/polaris_db'   hub project import polaris  --chain tron:1 --db-url-env POLARIS_DB
+   ZENITH_DB='postgres://…/zenith_db'     hub project import zenith   --chain tron:2 --chain solana:0 --chain ton:0 \
+                                            --chain ethereum:0 --chain bsc:0 --db-url-env ZENITH_DB
    ```
-   Each import prints the project's token and Dragonfly password once.
-3. **Stop the old indexers,** so they stop writing, then copy their Dragonfly state: cursors, seen markers,
-   the deposit streams with their consumer groups.
-   ```
-   hub dragonfly import --from 'redis://default:<pw>@<old sol dragonfly>' --dry-run   # look first
-   hub dragonfly import --from 'redis://default:<pw>@<old sol dragonfly>'
-   ```
-   Repeat for each old Dragonfly. Keys that already exist are skipped and reported.
-   - **The TRON cursor (`tron:cursor:mainnet`) is the one that matters most.** Without it the hub's TRON
-     indexer starts at the current block and every deposit made while switching is lost. Take it from the
-     old shared TRON indexer's Dragonfly, the one all three projects read: `--match 'tron:*'`.
-   - A Dragonfly that also holds an app's own keys (settings, prices, sessions) is imported with
-     `--match` only, e.g. `--match '*:deposits:zenith' --match 'solana:*'`, never whole.
-4. **Stop the old TRON node resource.** Two java-tron must never open `/data/tron-node` at once. Then
-   switch the node and the indexers on in the panel. The node starts on its existing database.
-5. **Point the projects at the hub.** Only the stream connection moves; `DRAGONFLY_URL` stays on the
-   project's own Dragonfly (settings, prices and `PUBLISH` there would get NOPERM on the hub).
-   - `STREAM_DRAGONFLY_URL` = the project's ACL URL on `10.0.5.1:21640`, with no database number in the
-     path (`SELECT` is not allowed).
-   - `INDEXER_ADMIN_TOKEN` (and any `INDEXER_ADMIN_TOKEN_<NET>`) = the project token. It answers 403 on
-     `/status` and `/reload`: health checks that call them move to the panel.
-   - Indexer URLs: `http://10.0.5.1:20040` for TRON and `:2104x` for the others, or through the edge,
-     `http://10.0.5.1:21000/v1/<chain>`. A project whose TRON URL used port 21040 must change it.
-   - The tenant name stays the project slug (`INDEXER_TENANT=zenith`, not a code default); any other
-     stream name gets NOPERM.
-   - The wallets' `TRON_HTTP_ENDPOINTS` = `https://hub.<domain>/tron-node`, with the same `X-Node-Token`.
-   - A consumer that creates its group at `$` (meridian's payments) skips whatever the hub wrote before
-     it first connects. If its stream was not imported, create the group first, as the project's user:
-     `XGROUP CREATE tron:deposits:meridian payments 0 MKSTREAM`.
-6. **Webhooks follow `HELIUS_WEBHOOK_URL` / `TONAPI_WEBHOOK_URL`.** The indexers re-register them on start.
-   Delete the old resources' webhooks at Helius and tonapi, or both keep being billed.
-   Check each project in the panel (Overview: watched counts, Deposits), then delete the old resources.
+   Save the printed token and Dragonfly password of each. In the panel, Chains → Test on every chain.
 
-If the cursors were not imported:
-- TRON starts at the current block. Set `TRON_START_BLOCK` (panel → tron-indexer → overrides) to the
-  last block the old indexer finished, or earlier, before its first start; remove it afterwards.
-- EVM: the same with `EVM_START_BLOCK`.
-- Solana and TON walk each address's recent history in their periodic backfill, so a short gap is
-  picked up.
-- Starting earlier than needed is safe: the projects' payments drop duplicates by transaction id.
+### B. The window
+1. **Stop the old indexers** (Coolify → Stop): `tron-indexer`, `solana-wallet-indexer`, `ton-wallet-indexer`.
+   Leave their Dragonflies running.
+2. **Copy their state** in the `panel` terminal, dry run first, for each of the three Dragonflies:
+   ```
+   OLD='redis://default:<pw>@203.0.113.10:3154' hub dragonfly import --from-env OLD --dry-run
+   OLD='redis://default:<pw>@203.0.113.10:3154' hub dragonfly import --from-env OLD
+   ```
+   Then `:17115` (Solana) and `:17125` (TON). These carry the TRON cursor, the seen markers and the deposit
+   streams with the consumer groups (polaris's group is `polaris`), so nothing is skipped or re-sent.
+3. **Stop the old node gracefully:** on the host `docker stop -t 300 <old tron-node container>`, then Stop the
+   `tron-lite-node` resource. A 10 s stop can corrupt the database.
+4. **Hub env:** `P2P_PORT=20018` (the existing `config.conf` listens there), `HUB_NODE_HOST=tron-node.example.net`,
+   `HUB_HOOKS_HOST=hooks.app-zenith.example`. Remove those two domains from the old resources and add them to
+   `edge`: `https://hub.<domain>:8080,https://tron-node.example.net:8080,https://hooks.app-zenith.example:8080`.
+   Redeploy.
+5. **Switch on in the panel:** tron-node (log: "snapshot already present", then java-tron syncs from where it
+   stopped; java-tron goes 4.8.2.1 → 4.8.2.3, same database), then tron, sol, ton, ethereum, bsc indexers.
+   Routes: the seeded `tron-node.example.net/wallet/` and `hooks.app-zenith.example/sol/`, `/ton/` are there.
+6. **Point the payments at the hub** (redeploy each). `DRAGONFLY_URL` stays on the project's own Dragonfly.
+   - meridian, polaris: `STREAM_DRAGONFLY_URL=redis://<slug>:<pw>@10.0.5.1:21640`,
+     `INDEXER_URL=http://10.0.5.1:21000/v1/tron`, `INDEXER_ADMIN_TOKEN=<project token>`.
+   - zenith payments: `STREAM_DRAGONFLY_URL=redis://zenith:<pw>@10.0.5.1:21640`, delete
+     `STREAM_DRAGONFLY_URL_TRON|SOLANA|TON` and `INDEXER_ADMIN_TOKEN_TRON`, `INDEXER_ADMIN_TOKEN=<project token>`,
+     `INDEXER_URL_TRON|SOLANA|TON=http://10.0.5.1:21000/v1/tron|solana|ton`.
+   - zenith backend: the same `INDEXER_URL_*` and token, and `INDEXER_TENANT=zenith` (it says `appzenith`).
+   - Wallets: nothing (same node domain and token).
+7. **Check:** the project pages (watched counts, indexer state), payments logs (consumer reading, no count
+   drift), a small test deposit per chain if possible.
+8. **Prune the node** once it follows the chain: TRON node page → Prune. The node stops, the Toolkit cuts a
+   new lite database next to the old one (TRON deposits and sweeps pause meanwhile), the node restarts on it,
+   and the old database is removed once the head moves on, or put back on failure. Then set `PRUNE_AT_GB`
+   (e.g. 300) for the daily automatic prune.
+
+### C. Afterwards
+Delete the old resources and their three Dragonflies after a day. To accept ETH/BSC, zenith needs
+`PAYMENTS_NETWORKS=…,ethereum,bsc`, `INDEXER_URL_ETHEREUM|BSC` and the admin switch.
+
+If the cursors were not imported: TRON starts at the current block, so set `TRON_START_BLOCK` (panel →
+tron-indexer → overrides) to the last block the old indexer finished before its first start; EVM the same
+with `EVM_START_BLOCK`; Solana and TON walk recent history in their periodic backfill. Starting earlier
+is safe: the payments drop duplicates.
 
 ## Development
 
