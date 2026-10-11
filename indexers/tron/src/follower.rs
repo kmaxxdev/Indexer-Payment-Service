@@ -14,8 +14,7 @@ use std::time::Duration;
 use num_traits::Zero;
 
 use crate::deposit::{self, Deposit};
-use crate::model::{Block, TxInfo};
-use crate::provider::HttpProvider;
+use crate::provider::Lane;
 use crate::supervise::{retry_forever, Backoff};
 use crate::tron::Addr20;
 use crate::{emit, state, tron, App};
@@ -60,6 +59,12 @@ pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
     app.follower_phase.store(crate::PHASE_FOLLOWING, Ordering::Relaxed);
 
     let conc = app.cfg.catchup_concurrency.max(1) as u64;
+    // Lag trend: compared once per health window, so `/health` notices a follower that advances
+    // but falls further behind the chain (e.g. starved of requests).
+    let window_ms = app.cfg.health_stale.as_millis() as u64;
+    app.lag_from.store(0, Ordering::Relaxed);
+    app.lag_to.store(0, Ordering::Relaxed);
+    let mut lag_ref: Option<(u64, u64)> = None; // (lag, measured at ms)
     loop {
         let head = match app.provider.get_now_block().await {
             Ok(h) => h.number,
@@ -75,12 +80,23 @@ pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
         }
         app.head_polled_at_ms.store(polled_at, Ordering::Relaxed);
         let target = head.saturating_sub(app.cfg.confirmations);
+        let lag = target.saturating_sub(last);
+        match lag_ref {
+            None => lag_ref = Some((lag, polled_at)),
+            Some((from, at)) if polled_at.saturating_sub(at) >= window_ms => {
+                app.lag_from.store(from, Ordering::Relaxed);
+                app.lag_to.store(lag, Ordering::Relaxed);
+                lag_ref = Some((lag, polled_at));
+            }
+            Some(_) => {}
+        }
 
         while last < target {
             let batch_end = (last + conc).min(target);
             let nums: Vec<u64> = ((last + 1)..=batch_end).collect();
             let fetched =
-                futures::future::join_all(nums.iter().map(|&n| fetch(&app.provider, n))).await;
+                futures::future::join_all(nums.iter().map(|&n| app.provider.get_block_with_infos(Lane::Live, n)))
+                    .await;
 
             let mut stalled = false;
             for (&n, res) in nums.iter().zip(fetched) {
@@ -164,15 +180,7 @@ async fn emit_deposits(app: &App, deposits: &[(Deposit, u64)], block: u64) -> bo
     true
 }
 
-async fn fetch(provider: &HttpProvider, n: u64) -> anyhow::Result<(Block, Vec<TxInfo>)> {
-    let (block, infos) = tokio::join!(
-        provider.get_block_by_num(n),
-        provider.get_transaction_info_by_block_num(n)
-    );
-    Ok((block?, infos?))
-}
-
-fn match_block(app: &App, block: &Block, infos: &[TxInfo], num: u64, head: u64) -> Vec<(Deposit, u64)> {
+fn match_block(app: &App, block: &crate::model::Block, infos: &[crate::model::TxInfo], num: u64, head: u64) -> Vec<(Deposit, u64)> {
     match_block_with(app, block, infos, num, head, |a| app.matcher.owners(a))
 }
 
@@ -181,8 +189,8 @@ fn match_block(app: &App, block: &Block, infos: &[TxInfo], num: u64, head: u64) 
 /// whole watched set; `backfill` passes a closure restricted to one tenant's fresh subset.
 fn match_block_with(
     app: &App,
-    block: &Block,
-    infos: &[TxInfo],
+    block: &crate::model::Block,
+    infos: &[crate::model::TxInfo],
     num: u64,
     head: u64,
     owners: impl Fn(&Addr20) -> u64,
@@ -266,8 +274,8 @@ const BACKFILL_RETRY_MAX: Duration = Duration::from_secs(60);
 pub enum BackfillFrom {
     /// The recent `backfill_blocks` window: addresses that bypassed `/watch`, or a fresh push.
     Window,
-    /// At least from this block (or the window, whichever reaches further back): addresses
-    /// re-armed by a backfill that could not read or deliver everything from here on.
+    /// At least from this block (or the window, whichever reaches further back): the retry of a
+    /// backfill that could not read or deliver everything from here on.
     Since(u64),
     /// The whole gap since this block (the boot cursor): the tenant's DB was down at boot, so the
     /// follower has advanced past its blocks.
@@ -311,7 +319,10 @@ async fn scan_blocks(
     let conc = app.cfg.catchup_concurrency.max(1);
     let mut out = ScanOutcome::default();
     for chunk in blocks.chunks(conc) {
-        let fetched = futures::future::join_all(chunk.iter().map(|&b| fetch(&app.provider, b))).await;
+        let fetched = futures::future::join_all(
+            chunk.iter().map(|&b| app.provider.get_block_with_infos(Lane::Backfill, b)),
+        )
+        .await;
         for (&b, res) in chunk.iter().zip(fetched) {
             let (block, infos) = match res {
                 Ok(v) => v,
@@ -334,8 +345,8 @@ async fn scan_blocks(
                         );
                     }
                     Err(e) => {
-                        // Do NOT drop it: the recipient is re-armed below.
-                        tracing::warn!(txid = %d.txid, block = b, "backfill emit failed: {e} — will retry via reload");
+                        // Do NOT drop it: the recipient's backfill is retried.
+                        tracing::warn!(txid = %d.txid, block = b, "backfill emit failed: {e} — will retry");
                         if let Some(h) = tron::base58_to_h20(&d.to_addr) {
                             out.emit_failed.push((h, b));
                         }
@@ -347,52 +358,69 @@ async fn scan_blocks(
     out
 }
 
+/// What an incomplete backfill leaves to do: these addresses, from here.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Retry {
+    pub addrs: HashSet<Addr20>,
+    pub from: BackfillFrom,
+}
+
+/// The retry an incomplete backfill needs, or None when it read and delivered everything. An
+/// unread block may hold a deposit to any of the addresses, so a fetch failure retries the whole
+/// set; an emit failure only the recipients whose deposit was not delivered. A gap recovery is
+/// retried as a gap recovery of the whole set (from the same start); anything else from the first
+/// block that failed.
+pub fn plan_retry(
+    set: &HashSet<Addr20>,
+    from: BackfillFrom,
+    unread: &[u64],
+    undelivered: &[(Addr20, u64)],
+) -> Option<Retry> {
+    let floor = unread.iter().copied().chain(undelivered.iter().map(|(_, b)| *b)).min()?;
+    Some(match from {
+        BackfillFrom::Gap(_) => Retry { addrs: set.clone(), from },
+        _ => Retry {
+            addrs: if unread.is_empty() { undelivered.iter().map(|(a, _)| *a).collect() } else { set.clone() },
+            from: BackfillFrom::Since(floor),
+        },
+    })
+}
+
 /// Backfill deposits for addresses that became watched (for one tenant) between live scans —
-/// they bypassed `/watch` or were just pushed (`Window`), were re-armed by an earlier backfill
-/// that did not finish (`Since`), or the tenant's DB was down at boot so the follower advanced
-/// the global cursor past its blocks (`Gap(boot_cursor)`, the WHOLE gap since boot, capped to
-/// the lite window). Matches ONLY these addresses and emits to the tenant's stream. The consumer
-/// dedupes on (network,txid,log,to), so re-emits are safe.
+/// they bypassed `/watch` or were just pushed (`Window`), are a retry of an earlier backfill that
+/// did not finish (`Since`), or the tenant's DB was down at boot so the follower advanced the
+/// global cursor past its blocks (`Gap(boot_cursor)`, the WHOLE gap since boot, capped to the lite
+/// window). Matches ONLY these addresses and emits to the tenant's stream. The consumer dedupes on
+/// (network,txid,log,to), so re-emits are safe. Runs on the backfill lane (its own share of the
+/// QPS budget), one at a time from the backfill queue (`backfills.rs`).
 ///
-/// Nothing is dropped: blocks that fail to fetch are retried (`BACKFILL_RETRY_ROUNDS`, with
-/// backoff); if some still fail, or a deposit could not be emitted, the affected addresses are
-/// re-armed — their owner bits cleared so the next reload (or `/watch` push) re-discovers them,
-/// with the first failed block remembered per address so that re-backfill reaches back to it (a
-/// failed gap recovery re-arms the whole set and resets the tenant to not-loaded, so the full-gap
-/// scan is retried rather than downgraded to the recent window).
-pub async fn backfill(app: Arc<App>, tenant_idx: usize, new_addrs: Vec<Addr20>, from: BackfillFrom) {
+/// Nothing is dropped, and the addresses stay watched by the live follower throughout: blocks
+/// that fail to fetch are retried (`BACKFILL_RETRY_ROUNDS`, with backoff); if some still fail, or
+/// a deposit could not be emitted, the returned `Retry` is queued again by the caller.
+pub async fn backfill(app: Arc<App>, tenant_idx: usize, new_addrs: Vec<Addr20>, from: BackfillFrom) -> Option<Retry> {
     if new_addrs.is_empty() {
-        return;
+        return None;
     }
     // A window backfill honours `backfill_blocks == 0` (operator disabled it); a gap recovery or
     // a retry of a failed backfill is a correctness path and always runs.
     if from == BackfillFrom::Window && app.cfg.backfill_blocks == 0 {
-        return;
+        return None;
     }
     let Some(tenant) = app.tenants.get(tenant_idx) else {
         tracing::error!(tenant_idx, "backfill: no such tenant");
-        return;
+        return None;
     };
     let set: HashSet<Addr20> = new_addrs.into_iter().collect();
     let bit = 1u64 << tenant_idx;
 
     let head = app.head.load(Ordering::Relaxed);
     if head == 0 {
-        // Head not polled yet (early boot). No gap has formed. For a gap recovery or a retry,
-        // re-arm so the next reload retries once the follower is running; a window backfill can
-        // be skipped (the live follower will cover forward from here).
-        match from {
-            BackfillFrom::Gap(f) => {
-                rearm(&app, tenant, tenant_idx, &set, true);
-                tenant.remember_rearmed(&set, f);
-            }
-            BackfillFrom::Since(f) => {
-                rearm(&app, tenant, tenant_idx, &set, false);
-                tenant.remember_rearmed(&set, f);
-            }
-            BackfillFrom::Window => {}
-        }
-        return;
+        // Head not polled yet (early boot). No gap has formed. A gap recovery or a retry is tried
+        // again later; a window backfill can be skipped (the live follower covers forward from here).
+        return match from {
+            BackfillFrom::Window => None,
+            _ => Some(Retry { addrs: set, from }),
+        };
     }
     let to = head.saturating_sub(app.cfg.confirmations);
     let start = backfill_start(to, app.cfg.backfill_blocks, from);
@@ -418,50 +446,51 @@ pub async fn backfill(app: Arc<App>, tenant_idx: usize, new_addrs: Vec<Addr20>, 
         pending = again.fetch_failed;
     }
 
-    let failed_floor = pending.iter().copied().chain(emit_failed.iter().map(|(_, b)| *b)).min();
-    if let Some(floor) = failed_floor {
-        if let BackfillFrom::Gap(gap_from) = from {
-            // A failed GAP recovery re-arms the whole tenant (all of `set`) and resets `loaded`,
-            // so the next reload re-runs the full-gap scan from the boot cursor. The gap start is
-            // remembered per address too, for one that comes back through a `/watch` push first.
-            rearm(&app, tenant, tenant_idx, &set, true);
-            tenant.remember_rearmed(&set, gap_from);
-        } else {
-            // Re-arm for a later backfill from the first block that failed. An unread block may
-            // hold a deposit to any of the addresses, so a fetch failure re-arms the whole set; an
-            // emit failure only the recipients whose deposit was not delivered.
-            let affected: HashSet<Addr20> =
-                if pending.is_empty() { emit_failed.iter().map(|(a, _)| *a).collect() } else { set.clone() };
-            rearm(&app, tenant, tenant_idx, &affected, false);
-            tenant.remember_rearmed(&affected, floor);
-        }
+    let retry = plan_retry(&set, from, &pending, &emit_failed);
+    if let Some(r) = &retry {
         tracing::error!(
             tenant = %tenant.name, unread_blocks = pending.len(), first_unread = pending.first().copied(),
-            undelivered = emit_failed.len(), retry_from = floor,
-            "backfill incomplete — addresses re-armed for the next reload"
+            undelivered = emit_failed.len(), retry_addresses = r.addrs.len(), retry_mode = ?r.from,
+            "backfill incomplete — queued for a retry (the addresses stay watched)"
         );
     }
     tracing::info!(
         tenant = %tenant.name, found, addresses = set.len(),
         unread_blocks = pending.len(), undelivered = emit_failed.len(), "backfill: done"
     );
-}
-
-/// Re-arm a set of addresses for re-discovery on the next reload: clear their owner bit
-/// (load_new returns only newly-set bits). When `reset_loaded`, also mark the tenant
-/// not-loaded so the reload re-runs the full-gap backfill rather than the recent window.
-fn rearm(app: &Arc<App>, tenant: &Arc<crate::Tenant>, tenant_idx: usize, addrs: &HashSet<Addr20>, reset_loaded: bool) {
-    for a in addrs {
-        app.matcher.remove(a, tenant_idx);
-    }
-    if reset_loaded {
-        tenant.loaded.store(false, Ordering::Relaxed);
-    }
+    retry
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_complete_backfill_needs_no_retry() {
+        let set: HashSet<Addr20> = [[1u8; 20]].into_iter().collect();
+        assert_eq!(plan_retry(&set, BackfillFrom::Window, &[], &[]), None);
+    }
+
+    #[test]
+    fn an_unread_block_retries_the_whole_set_from_the_first_failed_block() {
+        let set: HashSet<Addr20> = [[1u8; 20], [2u8; 20]].into_iter().collect();
+        let r = plan_retry(&set, BackfillFrom::Window, &[950, 900], &[([2u8; 20], 920)]).unwrap();
+        assert_eq!(r, Retry { addrs: set.clone(), from: BackfillFrom::Since(900) });
+    }
+
+    #[test]
+    fn an_undelivered_deposit_retries_only_its_recipient() {
+        let set: HashSet<Addr20> = [[1u8; 20], [2u8; 20]].into_iter().collect();
+        let r = plan_retry(&set, BackfillFrom::Since(800), &[], &[([2u8; 20], 920)]).unwrap();
+        assert_eq!(r, Retry { addrs: [[2u8; 20]].into_iter().collect(), from: BackfillFrom::Since(920) });
+    }
+
+    #[test]
+    fn a_failed_gap_recovery_is_retried_as_the_same_gap_recovery() {
+        let set: HashSet<Addr20> = [[1u8; 20], [2u8; 20]].into_iter().collect();
+        let r = plan_retry(&set, BackfillFrom::Gap(500), &[], &[([2u8; 20], 920)]).unwrap();
+        assert_eq!(r, Retry { addrs: set.clone(), from: BackfillFrom::Gap(500) });
+    }
 
     #[test]
     fn window_backfill_scans_the_recent_blocks() {

@@ -24,6 +24,8 @@ pub struct RawTransfer {
 pub struct Block {
     pub number: u64,
     pub timestamp_ms: i64,
+    /// How many transactions the block holds (all kinds); its receipts must number the same.
+    pub tx_count: usize,
     pub transfers: Vec<RawTransfer>,
 }
 

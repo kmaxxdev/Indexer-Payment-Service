@@ -12,8 +12,9 @@
 //!
 //! Storage split (so the service is portable into any infra):
 //!  - Each tenant's Postgres (`TENANT_<N>_DATABASE_URL`) is **read-only** — its watched set is
-//!    cold-loaded via `TENANT_<N>_SQL` (first column = hex address). The indexer owns no schema
-//!    and writes nothing there.
+//!    cold-loaded via `TENANT_<N>_SQL` (first column = hex address), its service wallets
+//!    (treasury / hotwallet / gaswallet) via the optional `TENANT_<N>_SERVICE_SQL` (`type, address`).
+//!    The indexer owns no schema and writes nothing there.
 //!  - Redis/Dragonfly (`DRAGONFLY_URL`, the indexer's OWN) holds the follower cursor
 //!    (`evm:<chain>:cursor`), the balances-mode baselines (`evm:<chain>:bal:block`,
 //!    `evm:<chain>:bal`), every tenant's output stream and the optional hub copy
@@ -81,6 +82,8 @@ pub struct Tenant {
     pub idx: usize,
     pub name: String,
     pub sql: String,
+    /// `TENANT_<N>_SERVICE_SQL`: the service wallets, merged into their groups at every load.
+    pub service_sql: Option<String>,
     pub stream: String,
     pub pg: PgPool,
     /// sha256 of the project token that may use this tenant's `/watch` routes.
@@ -105,6 +108,7 @@ impl Tenant {
             idx,
             name: tc.name.clone(),
             sql: tc.sql.clone(),
+            service_sql: tc.service_sql.clone(),
             stream: tc.stream.clone(),
             pg,
             token_sha256: tc.token_sha256,
@@ -483,6 +487,10 @@ pub async fn run() -> anyhow::Result<()> {
             Ok(n) => {
                 tracing::info!(tenant = %t.name, id = t.id, stream = %t.stream, loaded = n, "tenant cold-loaded");
                 t.loaded.store(true, Ordering::Relaxed);
+                // the service wallets right after (the window is empty: nothing to back-fill). A
+                // failed cold load skips them, not to wait out a down database twice: its retry
+                // (`load_until_loaded` → `reload_tenant`) runs both within seconds.
+                load_service(&t, &matcher).await;
             }
             Err(e) => tracing::error!(
                 tenant = %t.name, id = t.id,
@@ -670,8 +678,15 @@ async fn cold_load(pg: &PgPool, query: &str, matcher: &Matcher, idx: usize) -> a
 
 /// Re-run one tenant's query, add addresses that bypassed `/watch` to the live set (under its
 /// owner bit), and back-fill them from the recent window. A tenant's first successful load (its
-/// boot load failed) back-fills ALL its addresses. Returns `(rows_seen, new_count)`.
+/// boot load failed) back-fills ALL its addresses. Then its service query (`reload_service`),
+/// which never changes the outcome. Returns the deposits' `(rows_seen, new_count)`.
 pub async fn reload_tenant(app: &Arc<App>, idx: usize) -> (usize, usize) {
+    let r = reload_deposits(app, idx).await;
+    reload_service(app, idx).await;
+    r
+}
+
+async fn reload_deposits(app: &Arc<App>, idx: usize) -> (usize, usize) {
     let tenant = app.tenants[idx].clone();
     let was_loaded = tenant.loaded.load(Ordering::Relaxed);
     let mut new: Vec<evm::Addr20> = Vec::new();
@@ -721,6 +736,84 @@ pub async fn reload_tenant(app: &Arc<App>, idx: usize) -> (usize, usize) {
         }
     }
     (total, n_new)
+}
+
+/// What one run of a tenant's service query did (`load_service`).
+#[derive(Debug, Default)]
+pub struct ServiceLoad {
+    pub rows: usize,
+    /// Newly recorded per group, in `Group::ALL` order (deposits always 0).
+    pub added: [u64; 4],
+    /// Rows whose type is not treasury / hotwallet / gaswallet (any case).
+    pub skipped_type: usize,
+    /// Rows of a service type whose address does not parse.
+    pub invalid: u64,
+    /// The addresses newly recorded in a group: what `/watch` would back-fill.
+    pub fresh: HashSet<evm::Addr20>,
+}
+
+/// Sort service-query rows into `/watch`'s grouped work list (`Group::ALL` order, deposits left
+/// empty). Returns the work and how many rows named no service group.
+fn service_work(rows: Vec<(Option<String>, Option<String>)>) -> ([(Group, Vec<String>); 4], usize) {
+    let mut work: [(Group, Vec<String>); 4] =
+        [(Group::Deposits, Vec::new()), (Group::Treasury, Vec::new()), (Group::Hotwallet, Vec::new()), (Group::Gaswallet, Vec::new())];
+    let mut skipped = 0usize;
+    for (kind, address) in rows {
+        let gi = match kind.as_deref().and_then(Group::parse) {
+            Some(Group::Treasury) => 1,
+            Some(Group::Hotwallet) => 2,
+            Some(Group::Gaswallet) => 3,
+            // a deposit address is never taken from here: TENANT_<N>_SQL owns that group
+            Some(Group::Deposits) | None => {
+                skipped += 1;
+                continue;
+            }
+        };
+        // a NULL address is pushed as "", which `apply_watch` counts invalid
+        work[gi].1.push(address.unwrap_or_default());
+    }
+    (work, skipped)
+}
+
+/// Run a tenant's service query (`TENANT_<N>_SERVICE_SQL`) and merge its rows into the tenant's
+/// treasury / hotwallet / gaswallet groups through `/watch`'s own path (`apply_watch`: the same
+/// address parsing, detection bit and group bookkeeping). Merge-only: a wallet the query no longer
+/// returns stays watched until `DELETE /watch`. None when no query is configured or it failed — a
+/// warning, and nothing else changes (the deposit load, `loaded`, the cursor). Back-filling the
+/// fresh addresses is the caller's (`reload_service`); at boot the window is still empty.
+pub async fn load_service(tenant: &Tenant, matcher: &Matcher) -> Option<ServiceLoad> {
+    let query = tenant.service_sql.as_deref()?;
+    let rows = match store::fetch_service(&tenant.pg, query).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(tenant = %tenant.name, "service wallet query failed ({e:#}) — keeping the current service groups");
+            return None;
+        }
+    };
+    let n = rows.len();
+    let (work, skipped_type) = service_work(rows);
+    let (added, _rejected, invalid, fresh) = apply_watch(matcher, tenant.idx, &work);
+    let l = ServiceLoad { rows: n, added, skipped_type, invalid, fresh };
+    let count = |g| matcher.count_group(tenant.idx, g);
+    let (treasury, hotwallet, gaswallet) = (count(Group::Treasury), count(Group::Hotwallet), count(Group::Gaswallet));
+    let added: u64 = l.added.iter().sum();
+    if l.skipped_type > 0 || l.invalid > 0 {
+        tracing::warn!(
+            tenant = %tenant.name, rows = l.rows, added, skipped_type = l.skipped_type, invalid = l.invalid, treasury, hotwallet, gaswallet,
+            "service wallets loaded; skipped rows whose type is not treasury/hotwallet/gaswallet or whose address does not parse"
+        );
+    } else {
+        tracing::info!(tenant = %tenant.name, rows = l.rows, added, treasury, hotwallet, gaswallet, "service wallets loaded");
+    }
+    Some(l)
+}
+
+/// `load_service` into the live set, then back-fill what it newly recorded from the recent window,
+/// as `POST /watch` does.
+pub async fn reload_service(app: &Arc<App>, idx: usize) -> Option<ServiceLoad> {
+    let mut l = load_service(&app.tenants[idx], &app.matcher).await?;
+    follower::backfill(app, idx, Scope::Only(std::mem::take(&mut l.fresh)));
+    Some(l)
 }
 
 /// Reload every tenant. Returns aggregate `(rows_seen, new_count)`.
@@ -891,7 +984,8 @@ struct BulkReq {
 const MAX_BULK: usize = 10_000;
 
 // The registry mutates the IN-MEMORY set only — durable ownership of watched addresses is each
-// tenant's own DB (the TENANT_<N>_SQL source). The reload backstop re-syncs from it.
+// tenant's own DB (the TENANT_<N>_SQL source, and TENANT_<N>_SERVICE_SQL for the service groups).
+// The reload backstop re-syncs from it.
 // `?name=<tenant>` routes the address to that project; absent → the default tenant.
 
 /// 400 if there are no tenants (bootstrap mode) or `?name=` names a tenant that doesn't exist;
@@ -915,7 +1009,7 @@ fn resolve_tenant(app: &App, name: Option<&str>) -> Result<usize, Response> {
 
 /// Apply a grouped push to the matcher. Returns (added[4], rejected[4], invalid, freshly-watched
 /// addrs) in Group::ALL order.
-fn apply_watch(app: &Arc<App>, idx: usize, work: &[(Group, Vec<String>); 4]) -> ([u64; 4], [u64; 4], u64, HashSet<evm::Addr20>) {
+fn apply_watch(matcher: &Matcher, idx: usize, work: &[(Group, Vec<String>); 4]) -> ([u64; 4], [u64; 4], u64, HashSet<evm::Addr20>) {
     let mut added = [0u64; 4];
     let mut rejected = [0u64; 4];
     let mut invalid = 0u64;
@@ -924,7 +1018,7 @@ fn apply_watch(app: &Arc<App>, idx: usize, work: &[(Group, Vec<String>); 4]) -> 
         for a in addrs {
             match evm::parse_addr(a) {
                 None => invalid += 1,
-                Some(h20) => match app.matcher.add_grouped(h20, idx, *group) {
+                Some(h20) => match matcher.add_grouped(h20, idx, *group) {
                     GroupAdd::Added => {
                         added[gi] += 1;
                         fresh.insert(h20);
@@ -986,7 +1080,7 @@ async fn watch(
         return reply(StatusCode::BAD_REQUEST, json!({"error": format!("too many addresses (max {MAX_BULK} per request)")}));
     }
 
-    let (added, rejected, invalid, fresh) = apply_watch(&app, idx, &work);
+    let (added, rejected, invalid, fresh) = apply_watch(&app.matcher, idx, &work);
     follower::backfill(&app, idx, Scope::Only(fresh));
 
     reply(
@@ -1022,7 +1116,7 @@ async fn watch_bulk(
         (Group::Hotwallet, Vec::new()),
         (Group::Gaswallet, Vec::new()),
     ];
-    let (added, _rejected, invalid, fresh) = apply_watch(&app, idx, &work);
+    let (added, _rejected, invalid, fresh) = apply_watch(&app.matcher, idx, &work);
     follower::backfill(&app, idx, Scope::Only(fresh));
     reply(
         StatusCode::OK,
@@ -1301,6 +1395,37 @@ mod tests {
         assert!(!registry_allowed(Some("s3cret"), Some("s3cret!"), lan));
         assert!(!registry_allowed(Some("s3cret"), None, lo));
         assert!(!registry_allowed(Some("s3cret"), Some(""), lo));
+    }
+
+    #[test]
+    fn service_rows_sort_into_the_service_groups_only() {
+        let row = |t: Option<&str>, a: Option<&str>| (t.map(str::to_string), a.map(str::to_string));
+        let rows = vec![
+            row(Some("Treasury"), Some("0xaa")),
+            row(Some("HOTWALLET"), Some("0xbb")),
+            row(Some(" gaswallet "), None),
+            row(Some("deposits"), Some("0xcc")),
+            row(Some("cold"), Some("0xdd")),
+            row(None, Some("0xee")),
+        ];
+        let (work, skipped) = service_work(rows);
+        assert_eq!(skipped, 3, "deposits, an unknown type and a NULL type");
+        let groups: Vec<(Group, Vec<String>)> = work.into_iter().collect();
+        assert_eq!(
+            groups,
+            vec![
+                (Group::Deposits, vec![]),
+                (Group::Treasury, vec!["0xaa".to_string()]),
+                (Group::Hotwallet, vec!["0xbb".to_string()]),
+                (Group::Gaswallet, vec![String::new()]),
+            ],
+            "a NULL address is left for apply_watch to count invalid"
+        );
+        let m = Matcher::new();
+        let (added, _, invalid, fresh) = apply_watch(&m, 0, &service_work(vec![row(Some("treasury"), Some(&format!("0x{}", "AB".repeat(20)))), row(Some("gaswallet"), None)]).0);
+        assert_eq!((added, invalid, fresh.len()), ([0, 1, 0, 0], 1, 1));
+        assert_eq!(m.count_group(0, Group::Treasury), 1);
+        assert!(m.deposit_addresses().is_empty(), "service wallets stay out of balances mode");
     }
 
     fn sha(token: &str) -> [u8; 32] {

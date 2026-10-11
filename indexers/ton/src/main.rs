@@ -7,7 +7,8 @@
 //! One walk, two triggers (see `detect.rs`): every account's tonapi events are walked newest-first
 //! down to its lt cursor. (1) tonapi realtime account-tx webhooks (`POST /ton/tonapi/:secret`,
 //! only with a secret) trigger a walk of that account; (2) the periodic backfill pre-checks
-//! addresses 100 at a time (`last_transaction_lt`) and walks only the ones with something new: the
+//! addresses 100 at a time (`last_transaction_lt` of the address and of its USDT jetton wallet)
+//! and walks only the ones with something new: the
 //! hot ones (issued / active in the recent window, or not yet subscribed at tonapi) every pass, the
 //! rest of the watched set round-robin within the pass's request budget.
 //!
@@ -73,6 +74,9 @@ const WEBHOOK_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// A /watch call with at most this many addresses (the api's ping when a user opens the deposit
 /// screen) marks every one of them recent; bigger ones (payments' 10k chunks) only the new ones.
 const TOUCH_ALL_MAX: usize = 100;
+/// The sweep may spend at most 1/this of a pass's budget resolving USDT jetton wallets (the hot
+/// list resolves without a cap, within the budget).
+const SWEEP_RESOLVE_SHARE: u64 = 4;
 /// Unauthenticated tonapi: 1 request per 4 s (docs.tonconsole.com/tonapi).
 const KEYLESS_RPS: f64 = 0.25;
 
@@ -252,6 +256,10 @@ struct PassStats {
     checked: usize,
     precheck_failed: usize,
     walked: usize,
+    /// USDT jetton wallets resolved this pass (one get-method request each, then cached).
+    jw_resolved: usize,
+    /// Addresses pre-checked without their jetton wallet (not resolved yet: cap, budget, no answer).
+    jw_unresolved: usize,
     handled: usize,
     emitted: usize,
     partial: usize,
@@ -334,6 +342,7 @@ async fn main() -> anyhow::Result<()> {
             idx,
             name: tc.name.clone(),
             sql: tc.sql.clone(),
+            service_sql: tc.service_sql.clone(),
             stream: tc.stream.clone(),
             pg,
             loaded: AtomicBool::new(false),
@@ -431,6 +440,7 @@ async fn main() -> anyhow::Result<()> {
                 Ok(st) => tracing::info!(tenant = %t.name, rows = st.rows, invalid = st.invalid, owned = app.registry.count(idx), "tenant cold-loaded"),
                 Err(e) => tracing::error!(tenant = %t.name, "cold-load FAILED ({e:#}) — its addresses are not watched yet; /watch and the periodic reload will fill them"),
             }
+            sync_services(&app, idx).await;
         });
     }
     while loads.join_next().await.is_some() {}
@@ -582,6 +592,65 @@ async fn load_tenant(app: &Arc<App>, idx: usize) -> anyhow::Result<tenants::Load
     Ok(st)
 }
 
+/// What one run of a tenant's service SQL merged.
+#[derive(Debug, Default)]
+struct ServiceLoad {
+    rows: tenants::ServiceRows,
+    /// Newly recorded per group (treasury, hotwallet, gaswallet).
+    added: [u64; 3],
+}
+
+/// Run tenant `idx`'s service SQL (`TENANT_<id>_SERVICE_SQL`: rows `(type, address)`) and merge
+/// the rows into its service groups through the `/watch` code path ([`apply_watch`], no deposits):
+/// merge-only (a wallet gone from the table stays until `DELETE /watch/:address` or a restart), so
+/// the groups survive a restart without waiting for payments' next push. `None` = no service SQL.
+/// It never touches the deposit set or the tenant's `loaded` flag.
+async fn load_services(app: &Arc<App>, idx: usize) -> Option<anyhow::Result<ServiceLoad>> {
+    let t = &app.tenants[idx];
+    let sql = t.service_sql.as_deref()?;
+    let mut st = tenants::ServiceRows::default();
+    {
+        let mut rows = sqlx::query(sql).fetch(&t.pg);
+        while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+            let row = match row.with_context(|| format!("tenant `{}` service SQL", t.name)) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+            let kind = row.try_get::<String, _>(0).ok();
+            let addr = row.try_get::<String, _>(1).ok();
+            tenants::sort_service_row(kind.as_deref(), addr.as_deref(), &mut st);
+        }
+    }
+    let groups = std::mem::take(&mut st.groups);
+    let a = apply_watch(app, idx, Vec::new(), groups).await;
+    Some(Ok(ServiceLoad { rows: st, added: [a.added[1], a.added[2], a.added[3]] }))
+}
+
+/// [`load_services`] and its one log line (a failure is a warning: the deposit load and the
+/// groups already recorded are kept). Returns what `/reload` reports for it (`None` = no service SQL).
+async fn sync_services(app: &Arc<App>, idx: usize) -> Option<Value> {
+    let t = &app.tenants[idx];
+    match load_services(app, idx).await? {
+        Ok(l) => {
+            let skipped = l.rows.bad_type + l.rows.invalid;
+            let (treasury, hotwallet, gaswallet) = (l.added[0], l.added[1], l.added[2]);
+            if skipped > 0 {
+                tracing::warn!(
+                    tenant = %t.name, rows = l.rows.rows, treasury, hotwallet, gaswallet, other_type = l.rows.bad_type, invalid = l.rows.invalid,
+                    "service SQL: merged the service wallets, skipped rows of another type or with an undecodable address"
+                );
+            } else {
+                tracing::info!(tenant = %t.name, rows = l.rows.rows, treasury, hotwallet, gaswallet, "service SQL: merged the service wallets");
+            }
+            Some(json!({"rows": l.rows.rows, "added": {"treasury": treasury, "hotwallet": hotwallet, "gaswallet": gaswallet}, "other_type": l.rows.bad_type, "invalid": l.rows.invalid}))
+        }
+        Err(e) => {
+            tracing::warn!(tenant = %t.name, "service SQL failed ({e:#}) — keeping the service wallets already recorded");
+            Some(json!({"error": format!("service SQL failed: {e:#}")}))
+        }
+    }
+}
+
 /// Newly watched addresses tonapi already watches (the SET survived a restart, or the address
 /// was unwatched and watched again) are not pushed again.
 async fn restore_flags(app: &Arc<App>, fresh: &[Addr]) {
@@ -617,6 +686,7 @@ async fn reload_loop(app: Arc<App>) {
                 ),
                 Err(e) => tracing::warn!(tenant = %t.name, "reload failed ({e:#}) — keeping the current set"),
             }
+            sync_services(&app, idx).await;
         }
     }
 }
@@ -871,6 +941,8 @@ async fn backfill_loop(app: Arc<App>) {
             swept = st.swept,
             checked = st.checked,
             walked = st.walked,
+            jw_resolved = st.jw_resolved,
+            jw_unresolved = st.jw_unresolved,
             requests = st.requests,
             budget = st.budget,
             watched = app.registry.len(),
@@ -910,7 +982,7 @@ async fn backfill_pass(app: &Arc<App>) -> PassStats {
     let hot = registry::select_hot(&recent, now, app.cfg.backfill_recent_ms, &unsubscribed, max, |a| app.registry.contains(a));
     st.hot = hot.len();
     st.hot_unsubscribed = hot.iter().filter(|a| !app.registry.is_subscribed(a)).count();
-    check_and_walk(app, &hot, start, &mut st).await;
+    check_and_walk(app, &hot, start, &mut st, u64::MAX).await;
 
     let spent = app.tonapi.limiter.taken(Class::Backfill) - start;
     if app.cfg.backfill_sweep != Some(0) && spent < st.budget {
@@ -924,7 +996,8 @@ async fn backfill_pass(app: &Arc<App>) -> PassStats {
         };
         let skip: HashSet<Addr> = hot.iter().copied().collect();
         let sweep = app.registry.sweep_after(pos.as_ref(), n, &skip);
-        let done = check_and_walk(app, &sweep.addrs, start, &mut st).await;
+        let resolve_cap = (st.budget / SWEEP_RESOLVE_SHARE).max(1);
+        let done = check_and_walk(app, &sweep.addrs, start, &mut st, resolve_cap).await;
         st.swept = done;
         if done > 0 {
             if let Err(e) = store::set_sweep_pos(&app.redis, NETWORK, &unpack(&sweep.addrs[done - 1])).await {
@@ -945,11 +1018,20 @@ async fn backfill_pass(app: &Arc<App>) -> PassStats {
     st
 }
 
-/// Pre-check `addrs` 100 at a time (`last_transaction_lt` against the cursor) and walk the ones
-/// with something new, until the pass budget is spent. Returns how many addresses were fully
-/// handled (the sweep position moves only past those).
-async fn check_and_walk(app: &Arc<App>, addrs: &[Addr], start: u64, st: &mut PassStats) -> usize {
+/// Pre-check `addrs` 100 at a time and walk the ones with something new, until the pass budget is
+/// spent. Returns how many addresses were fully handled (the sweep position moves only past those).
+///
+/// The pre-check asks the bulk raw-account endpoint for each address **and** its canonical USDT
+/// jetton wallet (a USDT transfer with `forward_ton_amount = 0` changes only the jetton wallet):
+/// up to two bulk calls per 100 addresses. A jetton wallet not cached yet is resolved with the
+/// master's `get_wallet_address` (one request, cached 30 d in `ton:jw:<owner>`), at most
+/// `resolve_cap` of them in this call; an address left unresolved is pre-checked on its own lt only
+/// (and resolved on a later pass). After a complete walk the stamp the pre-check saw is recorded
+/// (`registry::Seen`), so an account is walked again only when its own lt or its jetton wallet's
+/// lt moves.
+async fn check_and_walk(app: &Arc<App>, addrs: &[Addr], start: u64, st: &mut PassStats, resolve_cap: u64) -> usize {
     let spent = || app.tonapi.limiter.taken(Class::Backfill) - start;
+    let mut resolved = 0u64;
     let mut done = 0;
     for chunk in addrs.chunks(BULK_ACCOUNTS) {
         if spent() >= st.budget {
@@ -957,14 +1039,6 @@ async fn check_and_walk(app: &Arc<App>, addrs: &[Addr], start: u64, st: &mut Pas
             return done;
         }
         let raws: Vec<String> = chunk.iter().map(unpack).collect();
-        let lts = match app.tonapi.last_lts(&raws).await {
-            Ok(m) => Some(m),
-            Err(e) => {
-                tracing::warn!("backfill: bulk pre-check failed ({e:#}) — walking the chunk");
-                st.precheck_failed += 1;
-                None
-            }
-        };
         let marks = match store::walk_marks(&app.redis, NETWORK, &raws).await {
             Ok(m) => m,
             Err(e) => {
@@ -972,11 +1046,61 @@ async fn check_and_walk(app: &Arc<App>, addrs: &[Addr], start: u64, st: &mut Pas
                 return done;
             }
         };
+        let mut jws: Vec<Option<String>> = Vec::with_capacity(raws.len());
+        for (raw, m) in raws.iter().zip(&marks) {
+            if m.jw.is_some() {
+                jws.push(m.jw.clone());
+                continue;
+            }
+            if resolved >= resolve_cap || spent() >= st.budget {
+                st.jw_unresolved += 1;
+                jws.push(None);
+                continue;
+            }
+            resolved += 1;
+            match app.tonapi.usdt_wallet_of(raw).await {
+                Ok(Some(w)) => {
+                    st.jw_resolved += 1;
+                    if let Err(e) = store::set_usdt_wallet(&app.redis, NETWORK, raw, &w).await {
+                        tracing::warn!(owner = %raw, "jetton wallet not cached in dragonfly: {e:#}");
+                    }
+                    jws.push(Some(w));
+                }
+                Ok(None) => {
+                    st.jw_unresolved += 1;
+                    jws.push(None);
+                }
+                Err(e) => {
+                    tracing::debug!(owner = %raw, "jetton wallet not resolved: {e:#}");
+                    st.jw_unresolved += 1;
+                    jws.push(None);
+                }
+            }
+        }
+        let mut ask: Vec<String> = raws.clone();
+        ask.extend(jws.iter().flatten().cloned());
+        let mut lts: Option<HashMap<String, u64>> = Some(HashMap::with_capacity(ask.len()));
+        for part in ask.chunks(BULK_ACCOUNTS) {
+            match app.tonapi.last_lts(part).await {
+                Ok(m) => {
+                    if let Some(all) = lts.as_mut() {
+                        all.extend(m);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("backfill: bulk pre-check failed ({e:#}) — walking the chunk");
+                    st.precheck_failed += 1;
+                    lts = None;
+                    break;
+                }
+            }
+        }
+        let checked_at = store::now_ms();
         for (i, raw) in raws.iter().enumerate() {
-            let (cursor, unfinished) = marks[i];
-            let last = lts.as_ref().and_then(|m| m.get(raw).copied());
+            let m = &marks[i];
+            let stamp = precheck_stamp(lts.as_ref(), raw, jws[i].as_deref());
             st.checked += 1;
-            if !registry::needs_walk(last, cursor, unfinished) || !app.registry.contains(&chunk[i]) {
+            if !registry::needs_walk(stamp, m.cursor, m.unfinished, m.seen.as_ref()) || !app.registry.contains(&chunk[i]) {
                 continue;
             }
             if spent() >= st.budget {
@@ -993,6 +1117,12 @@ async fn check_and_walk(app: &Arc<App>, addrs: &[Addr], start: u64, st: &mut Pas
                     if !r.complete {
                         st.partial += 1;
                     }
+                    if let (true, false, Some(stamp)) = (r.complete, r.held, stamp) {
+                        let seen = registry::Seen::after_walk(m.seen.as_ref(), stamp, checked_at);
+                        if let Err(e) = store::set_seen(&app.redis, NETWORK, raw, &seen).await {
+                            tracing::warn!(address = %raw, "backfill: walk stamp not saved ({e:#}) — walked again next pass");
+                        }
+                    }
                 }
                 Some(Err(e)) => {
                     st.failed += 1;
@@ -1003,6 +1133,18 @@ async fn check_and_walk(app: &Arc<App>, addrs: &[Addr], start: u64, st: &mut Pas
         done += chunk.len();
     }
     done
+}
+
+/// The pre-check's view of one address: its own lt and, when its jetton wallet is resolved, that
+/// wallet's lt. `None` (walk) when the pre-check failed or either account is missing from it.
+fn precheck_stamp(lts: Option<&HashMap<String, u64>>, owner: &str, jw: Option<&str>) -> Option<registry::Stamp> {
+    let lts = lts?;
+    let owner_lt = *lts.get(owner)?;
+    let jw_lt = match jw {
+        Some(w) => Some(*lts.get(w)?),
+        None => None,
+    };
+    Some(registry::Stamp { owner: owner_lt, jw: jw_lt })
 }
 
 // ── HTTP ───────────────────────────────────────────────────────────────────────────────
@@ -1390,7 +1532,8 @@ async fn unwatch(
 }
 
 /// Re-run the SQL and merge it into the live set: `?name=<tenant>` that tenant, absent every tenant
-/// (like tron-indexer). 503 when a tenant's query failed (the others are still merged).
+/// (like tron-indexer). 503 when a tenant's query failed (the others are still merged). A tenant's
+/// service SQL runs right after and is reported under `services`; it never makes the reload fail.
 async fn reload(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<TenantQuery>) -> Response {
     if let Some(r) = admin_guard(&app, &headers, peer.ip()) {
         return r;
@@ -1407,18 +1550,23 @@ async fn reload(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Sock
     let mut per = Vec::with_capacity(targets.len());
     for idx in targets {
         let name = &app.tenants[idx].name;
-        match load_tenant(&app, idx).await {
+        let mut entry = match load_tenant(&app, idx).await {
             Ok(st) => {
                 let n = st.fresh.len() + st.shared.len();
                 rows += st.rows;
                 new += n;
-                per.push(json!({"tenant": name, "rows": st.rows, "new": n, "deposits": app.registry.count(idx)}));
+                json!({"tenant": name, "rows": st.rows, "new": n, "deposits": app.registry.count(idx)})
             }
             Err(e) => {
                 failed = true;
-                per.push(json!({"tenant": name, "error": format!("reload failed: {e:#}")}));
+                json!({"tenant": name, "error": format!("reload failed: {e:#}")})
             }
+        };
+        // reported, but a service SQL failure never makes the reload a 503
+        if let Some(services) = sync_services(&app, idx).await {
+            entry["services"] = services;
         }
+        per.push(entry);
     }
     let code = if failed { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
     let mut body = json!({"rows": rows, "new": new, "watched": app.registry.len(), "tenants": per});
@@ -1524,6 +1672,16 @@ mod tests {
     }
 
     #[test]
+    fn the_precheck_stamp_needs_the_owner_and_its_resolved_jetton_wallet() {
+        let lts: HashMap<String, u64> = [("o".to_string(), 5), ("w".to_string(), 0)].into();
+        assert_eq!(precheck_stamp(Some(&lts), "o", Some("w")), Some(registry::Stamp { owner: 5, jw: Some(0) }));
+        assert_eq!(precheck_stamp(Some(&lts), "o", None), Some(registry::Stamp { owner: 5, jw: None }));
+        assert_eq!(precheck_stamp(Some(&lts), "o", Some("x")), None, "resolved jetton wallet missing from the answer: walk");
+        assert_eq!(precheck_stamp(Some(&lts), "x", None), None, "owner missing: walk");
+        assert_eq!(precheck_stamp(None, "o", Some("w")), None, "pre-check failed: walk");
+    }
+
+    #[test]
     fn the_backfill_budget_is_a_share_of_the_rps() {
         assert_eq!(cfg_with(1.0, 300_000, 0.5).backfill_budget(), 150);
         assert_eq!(cfg_with(10.0, 300_000, 0.5).backfill_budget(), 1_500);
@@ -1624,5 +1782,30 @@ mod tests {
         let c = apply_push(&reg, &svc, route(Some("other")), vec![raw(2)], Default::default());
         assert_eq!((c.added, c.fresh.len(), c.touch.clone()), ([0; 4], 0, vec![raw(2)]));
         assert!(tenants::resolve(&names, 0, Some("nobody")).is_err());
+    }
+
+    #[test]
+    fn service_sql_rows_merge_like_a_watch_push() {
+        let (reg, svc) = (Registry::default(), Services::default());
+        // payments pushed a treasury before the restart… gone; the SQL brings it back with the rest
+        let mut rows = tenants::ServiceRows::default();
+        for (kind, addr) in [("Treasury", raw(8)), ("hotwallet", raw(7)), ("gaswallet", raw(9)), ("cold", raw(6)), ("gaswallet", "junk".into())] {
+            tenants::sort_service_row(Some(kind), Some(&addr), &mut rows);
+        }
+        let a = apply_push(&reg, &svc, 1, Vec::new(), std::mem::take(&mut rows.groups));
+        assert_eq!((a.added, a.invalid, rows.bad_type, rows.invalid), ([0, 1, 1, 1], 0, 1, 1));
+        assert!(a.fresh.is_empty() && a.touch.is_empty(), "service wallets are recorded, not watched");
+        assert_eq!(reg.len(), 0);
+        // what /watch/count reports
+        let counts = |idx| (svc.count(idx, Group::Treasury), svc.count(idx, Group::Hotwallet), svc.count(idx, Group::Gaswallet));
+        assert_eq!((counts(1), counts(0)), ((1, 1, 1), (0, 0, 0)));
+        // merge-only: a reload with fewer rows adds nothing and drops nothing; a /watch push after it
+        // sees the same wallets as duplicates
+        let mut again = tenants::ServiceRows::default();
+        tenants::sort_service_row(Some("gaswallet"), Some(&raw(9)), &mut again);
+        let b = apply_push(&reg, &svc, 1, Vec::new(), again.groups);
+        assert_eq!(b.added, [0; 4]);
+        let c = apply_push(&reg, &svc, 1, Vec::new(), [vec![raw(8)], vec![raw(7)], vec![]]);
+        assert_eq!((c.added, counts(1)), ([0; 4], (1, 1, 1)));
     }
 }

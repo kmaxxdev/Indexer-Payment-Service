@@ -240,6 +240,13 @@ The six EVM services run the same `indexers/evm` image with `EVM_CHAIN=<chain>`.
   - Both XADDs go in the same atomic pipeline (MULTI/EXEC) as the existing write.
   - A failure fails the emit exactly like the existing write does, so the existing retry covers both.
     Duplicates in the hub stream are fine: the panel dedupes.
+- `TENANT_<id>_SERVICE_SQL` (optional; unset or empty = off): rows `(type, address)`, type
+  treasury|hotwallet|gaswallet (case-insensitive), loaded into the tenant's service groups at the boot
+  cold-load and every reload, right after the deposits SQL.
+  - It goes through the same path as `POST /watch` for those groups, merge-only, so the groups survive an
+    indexer restart instead of waiting up to 10 min for the project's payments to push them again.
+  - Other types and invalid addresses are skipped and counted in one log line.
+  - A failure only logs a warning: the deposit load, the tenant's loaded state and gap recovery are unaffected.
 - Tenants keep coming from `TENANT_IDS` and `TENANT_<id>_NAME|DATABASE_URL|SQL|STREAM`, and the indexer
   still cold-loads addresses from the project's Postgres. In v2 the panel generates these keys (overlay) from
   its projects table; compose no longer sets them.
@@ -249,6 +256,7 @@ The six EVM services run the same `indexers/evm` image with `EVM_CHAIN=<chain>`.
   - `projects(id INTEGER PK, slug UNIQUE, name, enabled, token_hash, token_last4, created_at, created_by)`;
   - `project_chains(project_id, chain, enabled, tenant_id, database_url_enc, sql, wallets_sql, stream,
     updated_at, UNIQUE(project_id, chain), UNIQUE(chain, tenant_id))`;
+  - migration 4 adds `project_chains.service_sql` (NULL = default, `''` = off);
   - `deposits(...)` (see the types), `UNIQUE(chain, tenant, txid, log_index, to_addr)`.
 - **Slug:** `^[a-z][a-z0-9]{1,31}$`. It is the tenant name (`TENANT_<id>_NAME`), the default stream suffix
   and the Dragonfly ACL user. Existing tenants are `meridian`, `polaris` and `zenith`.
@@ -263,12 +271,14 @@ The six EVM services run the same `indexers/evm` image with `EVM_CHAIN=<chain>`.
   - `wallets_sql`: `SELECT address, "createdAt" AS created_at, label, status FROM deposit_address WHERE
     network='<chain>'`. The panel wraps it as a subquery for search, the since filter, ordering and paging.
   - `stream`: `<chain>:deposits:<slug>`.
+  - `service_sql`: `SELECT "type", address FROM service_wallet WHERE network='<chain>'` (the schema all three
+    projects share).
 - **Credentials:**
   - Project token: `randomToken(32)`, shown once, stored as sha256.
   - Dragonfly ACL password: shown once, never stored, set through ACL SETUSER. Rotating either one shows
     the new value once.
 - **Overlay:** for an indexer component, the panel emits
-  - `TENANT_IDS` plus `TENANT_<id>_NAME|DATABASE_URL|SQL|STREAM|TOKEN_SHA256` for every enabled chain row
+  - `TENANT_IDS` plus `TENANT_<id>_NAME|DATABASE_URL|SQL|SERVICE_SQL|STREAM|TOKEN_SHA256` for every enabled chain row
     of every enabled project of that chain;
   - `unset` for every `TENANT_<n>_*` key (n in 0..63) that is not emitted.
   
@@ -379,3 +389,15 @@ connect snippets.
     - node routes without the token got 401, and the ACL user was limited to its stream (go-redis v9.20.1
       consumer cycle verified);
     - the UI was checked in a browser against the real server.
+- 2026-10-11: app-zenith fixes and service wallets.
+  - The indexers were copied from app-zenith 4c8292f, which lacked d733bba (merged later through cc9fd67).
+    Ported: the canonical Solana USDC mint `EPjF…TDt1v` (the old one never matched a deposit), TRON
+    block + receipts from one endpoint and cross-checked, the TRON backfill worker on half of
+    `TRON_MAX_QPS`, `/health` 503 on growing lag, the TON no-forward USDT pre-check (`ton:jw:*`,
+    `ton:bf:seen:*`). The TRON legacy single-tenant fallback (`DATABASE_URL`/`WATCHED_QUERY`) is gone;
+    `TENANT_IDS` unset or empty means zero tenants.
+  - `TENANT_<id>_SERVICE_SQL` in all four crates and the panel (migration 4, default on): treasury,
+    hot and gas wallets survive indexer restarts, which "Apply" now causes for every tenant of a chain.
+  - The projects (meridian, polaris, app-zenith) were read for the move: only payments consumes the
+    streams; `DRAGONFLY_URL` must stay on each project's own Dragonfly; README runbook corrected (the TRON
+    cursor must be imported or `TRON_START_BLOCK` set, the old README claim of a 1500-block re-read was wrong).

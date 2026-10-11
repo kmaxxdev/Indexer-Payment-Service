@@ -159,12 +159,18 @@ export class ProjectDb implements PoolCloser {
     });
   }
 
-  /** "Test connection": the indexer's cold-load query (watched) and the wallets query, counted. */
-  async test(projectId: number, chain: ChainId, url: string | null, sql: string, walletsSql: string): Promise<ChainTest> {
+  /**
+   * "Test connection": the indexer's cold-load query (watched) and the wallets query, counted. The
+   * service wallets query ('' = off) is counted too, but only reports in `service`/`serviceError`:
+   * it never fails the test. It must have the columns type and address (the count references both).
+   */
+  async test(projectId: number, chain: ChainId, url: string | null, sql: string, walletsSql: string, serviceSql = ''): Promise<ChainTest> {
     const t0 = Date.now();
-    if (!url) return { ok: false, watched: null, wallets: null, error: 'no database URL is set for this chain', ms: 0 };
+    if (!url) return { ok: false, watched: null, wallets: null, error: 'no database URL is set for this chain', ms: 0, service: null, serviceError: null };
     let watched: number | null = null;
     let wallets: number | null = null;
+    let service: number | null = null;
+    let serviceError: string | null = null;
     const errors: string[] = [];
     try {
       watched = await this.readOnly(projectId, chain, url, async (q) => Number((await q(`SELECT count(*) AS n FROM ${sub(sql)} s`))[0]?.n ?? 0));
@@ -176,6 +182,23 @@ export class ProjectDb implements PoolCloser {
     } catch (e) {
       errors.push(`walletsSql: ${(e as Error).message}`);
     }
-    return { ok: errors.length === 0, watched, wallets, error: errors.length ? errors.join('; ') : null, ms: Date.now() - t0 };
+    if (serviceSql.trim() !== '') {
+      try {
+        const r = await this.readOnly(projectId, chain, url, async (q) =>
+          (
+            await q(
+              `SELECT count(*) AS n, count(*) FILTER (WHERE s.address IS NULL OR s."type" IS NULL
+                 OR s."type"::text NOT IN ('treasury', 'hotwallet', 'gaswallet')) AS other FROM ${sub(serviceSql)} s`,
+            )
+          )[0],
+        );
+        service = Number(r?.n ?? 0);
+        const other = Number(r?.other ?? 0);
+        if (other > 0) serviceError = `serviceSql: ${other} row(s) without an address or with a type other than treasury, hotwallet, gaswallet`;
+      } catch (e) {
+        serviceError = `serviceSql: ${(e as Error).message}`;
+      }
+    }
+    return { ok: errors.length === 0, watched, wallets, error: errors.length ? errors.join('; ') : null, ms: Date.now() - t0, service, serviceError };
   }
 }

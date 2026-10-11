@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256 } from '../src/server/crypto.ts';
-import { buildConnectInfo, defaultSql, defaultStream, defaultWalletsSql, maskDbUrl } from '../src/server/projects.ts';
+import { migrate } from '../src/server/db.ts';
+import { buildConnectInfo, defaultServiceSql, defaultSql, defaultStream, defaultWalletsSql, maskDbUrl } from '../src/server/projects.ts';
 import { internalGet, login, makePanel } from './helpers.ts';
 
 const URL_TRON = 'postgres://zenith_ro:s3cret-pass-XYZ@db.zenith.internal:5432/payments';
@@ -101,6 +102,7 @@ test('chains: database URL required to enable, masked, tenant ids lowest-free / 
   assert.equal(tron.component, 'tron-indexer');
   assert.equal(tron.sql, defaultSql('tron'));
   assert.equal(tron.walletsSql, defaultWalletsSql('tron'));
+  assert.equal(tron.serviceSql, defaultServiceSql('tron'));
   assert.equal(tron.stream, 'tron:deposits:zenith');
   assert.ok(!JSON.stringify(r.body).includes('s3cret'));
   assert.deepEqual(r.body.chains, [{ chain: 'tron', enabled: true }]);
@@ -163,20 +165,23 @@ test('overlay: TENANT_* from the enabled chains of enabled projects, unsets for 
   assert.deepEqual(exports, [
     "export TENANT_0_DATABASE_URL='" + URL_TRON + "'",
     "export TENANT_0_NAME='meridian'",
+    `export TENANT_0_SERVICE_SQL='${defaultServiceSql('tron').replaceAll("'", `'\\''`)}'`,
     `export TENANT_0_SQL='${defaultSql('tron').replaceAll("'", `'\\''`)}'`,
     "export TENANT_0_STREAM='tron:deposits:meridian'",
     `export TENANT_0_TOKEN_SHA256='${sha256(created.meridian!)}'`,
     "export TENANT_2_DATABASE_URL='" + URL_TRON + "'",
     "export TENANT_2_NAME='zenith'",
+    `export TENANT_2_SERVICE_SQL='${defaultServiceSql('tron').replaceAll("'", `'\\''`)}'`,
     "export TENANT_2_SQL='SELECT address FROM x WHERE its = '\\''ok'\\'''",
     "export TENANT_2_STREAM='tron:deposits:zenith'",
     `export TENANT_2_TOKEN_SHA256='${sha256(created.zenith!)}'`,
     "export TENANT_IDS='0,2'",
   ]);
   const unsets = lines.filter((l) => l.startsWith('unset '));
-  assert.equal(unsets.length, 62 * 5); // TENANT_<n>_* for the 62 unused ids; tron has no prefixed variant
+  assert.equal(unsets.length, 62 * 6); // TENANT_<n>_* for the 62 unused ids; tron has no prefixed variant
   assert.ok(unsets.includes('unset TENANT_1_NAME'));
   assert.ok(unsets.includes('unset TENANT_63_TOKEN_SHA256'));
+  assert.ok(unsets.includes('unset TENANT_1_SERVICE_SQL'));
   assert.ok(!unsets.some((l) => /TENANT_(0|2)_/.test(l)));
 
   const sol = await overlay(p, 'sol-indexer', '172.20.0.12');
@@ -184,7 +189,8 @@ test('overlay: TENANT_* from the enabled chains of enabled projects, unsets for 
   assert.ok(sol.includes("export TENANT_0_DATABASE_URL='" + URL_SOL + "'"));
   assert.ok(sol.includes('unset SOL_TENANT_IDS'));
   assert.ok(sol.includes('unset SOL_TENANT_0_DATABASE_URL'));
-  assert.equal(sol.filter((l) => l.startsWith('unset SOL_TENANT_')).length, 1 + 64 * 5);
+  assert.ok(sol.includes('unset SOL_TENANT_0_SERVICE_SQL'));
+  assert.equal(sol.filter((l) => l.startsWith('unset SOL_TENANT_')).length, 1 + 64 * 6);
 
   // a disabled project drops out; no tenant at all → TENANT_IDS unset (the indexer boots with none)
   await p.json('PUT', '/api/projects/zenith', { enabled: false });
@@ -316,6 +322,7 @@ test('connect info: private (published ports, streams, Dragonfly) and public (/v
         databaseUrl: null,
         sql: '',
         walletsSql: '',
+        serviceSql: '',
         stream: `${chain}:deposits:x`,
         pending: false,
       })),
@@ -461,4 +468,130 @@ test('helpers: masked database URL', () => {
   assert.equal(maskDbUrl(null), null);
   assert.equal(maskDbUrl(URL_TRON), 'postgres://••••ents');
   assert.equal(maskDbUrl('postgres://x'), 'postgres://••••');
+});
+
+test('migration 4: a v3 database gets project_chains.service_sql, existing rows keep the default (NULL)', async () => {
+  const p = await setup();
+  await p.json('POST', '/api/projects', { slug: 'zenith' });
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { databaseUrl: URL_TRON, enabled: true });
+  // back to the v3 shape
+  p.db.exec('ALTER TABLE project_chains DROP COLUMN service_sql; UPDATE schema_version SET version = 3;');
+  migrate(p.db);
+  assert.equal((p.db.prepare('SELECT version FROM schema_version').get() as any).version, 4);
+  assert.equal((p.db.prepare("SELECT service_sql FROM project_chains WHERE chain = 'tron'").get() as any).service_sql, null);
+  assert.equal((await p.json('GET', '/api/projects/zenith')).body.chainsDetail[0].serviceSql, defaultServiceSql('tron'));
+  migrate(p.db); // idempotent
+  assert.equal((p.db.prepare('SELECT version FROM schema_version').get() as any).version, 4);
+});
+
+test('serviceSql: default per chain, validated like sql, null = default, "" = off (unset), sql/walletsSql unchanged', async () => {
+  const p = await setup();
+  await p.json('POST', '/api/projects', { slug: 'zenith' });
+  assert.equal(defaultServiceSql('ton'), `SELECT "type", address FROM service_wallet WHERE network='ton'`);
+  let r = await p.json('PUT', '/api/projects/zenith/chains/tron', { tenantId: 0, databaseUrl: URL_TRON, enabled: true });
+  assert.equal(r.body.chainsDetail[0].serviceSql, defaultServiceSql('tron'));
+  for (const bad of ['DELETE FROM service_wallet', 'SELECT 1; DROP TABLE x', 'SELECT ' + 'x'.repeat(8000)])
+    assert.equal((await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: bad })).body.error, 'bad_sql', bad.slice(0, 20));
+  assert.equal((await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: 5 })).body.error, 'bad_field');
+  const row = () => p.db.prepare("SELECT sql, wallets_sql, service_sql FROM project_chains WHERE chain = 'tron'").get() as any;
+  const env = async () => (await overlay(p, 'tron-indexer', '172.20.0.11')).filter((l) => l.includes('TENANT_0_SERVICE_SQL'));
+
+  // default: emitted, stored NULL
+  assert.equal(row().service_sql, null);
+  assert.deepEqual(await env(), [`export TENANT_0_SERVICE_SQL='${defaultServiceSql('tron').replaceAll("'", `'\\''`)}'`]);
+  // custom: folded to one line, trailing ; dropped
+  r = await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: 'SELECT kind AS "type", addr AS address\n FROM wallets;' });
+  assert.equal(r.body.chainsDetail[0].serviceSql, 'SELECT kind AS "type", addr AS address FROM wallets');
+  assert.deepEqual(await env(), [`export TENANT_0_SERVICE_SQL='SELECT kind AS "type", addr AS address FROM wallets'`]);
+  // '' (or blanks) = off: stored '', returned '', the key unset
+  r = await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: '  ' });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.chainsDetail[0].serviceSql, '');
+  assert.equal(row().service_sql, '');
+  assert.deepEqual(await env(), ['unset TENANT_0_SERVICE_SQL']);
+  assert.equal(p.projects.chainConfig('zenith', 'tron').serviceSql, '');
+  // absent = keep (off stays off)
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { sql: "SELECT address FROM x WHERE network='tron'" });
+  assert.equal(row().service_sql, '');
+  // null = back to the default; the default text sent back is stored as NULL too
+  r = await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: null });
+  assert.equal(r.body.chainsDetail[0].serviceSql, defaultServiceSql('tron'));
+  assert.equal(row().service_sql, null);
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: '' });
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: defaultServiceSql('tron') });
+  assert.equal(row().service_sql, null);
+  // sql / walletsSql keep their old meaning: '' = the default, null = keep
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { sql: null, walletsSql: null });
+  assert.equal(row().sql, "SELECT address FROM x WHERE network='tron'");
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { sql: '', walletsSql: '' });
+  assert.deepEqual([row().sql, row().wallets_sql], [null, null]);
+  // the env table describes the generated key
+  const d = (await p.json('GET', '/api/components/tron-indexer')).body;
+  assert.equal(d.env.find((x: any) => x.key === 'TENANT_0_SERVICE_SQL')?.description, 'Generated from project zenith (Projects page).');
+  assert.equal(p.projects.tenantNotes('tron-indexer').TENANT_0_SERVICE_SQL, 'Generated from project zenith (Projects page).');
+  // never a manual override
+  assert.equal((await p.json('PUT', '/api/components/tron-indexer/env', { set: { TENANT_0_SERVICE_SQL: 'x' } })).body.error, 'managed_key');
+});
+
+test('serviceSql: a change marks the indexer pending and is audited by name only', async () => {
+  const p = await setup();
+  await p.json('POST', '/api/projects', { slug: 'zenith' });
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { databaseUrl: URL_TRON, enabled: true });
+  await p.json('POST', '/api/apply', {});
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual((await p.json('GET', '/api/apply')).body.pending, []);
+  // sending the default again changes nothing
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: defaultServiceSql('tron') });
+  assert.deepEqual((await p.json('GET', '/api/apply')).body.pending, []);
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: '' });
+  assert.deepEqual((await p.json('GET', '/api/apply')).body.pending, ['tron-indexer']);
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: 'SELECT "type", address FROM secret_service_table' });
+  const entries = (await p.json('GET', '/api/audit?limit=100')).body.entries.filter((e: any) => e.action === 'project.chain');
+  assert.deepEqual(JSON.parse(entries[0].detail).changed, ['serviceSql']);
+  assert.ok(!JSON.stringify(entries).includes('secret_service_table'));
+});
+
+test('chain test: the service wallets query is counted, its failure only reported, off = not run, URL never leaked', async () => {
+  const p = await setup();
+  await p.json('POST', '/api/projects', { slug: 'zenith' });
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { databaseUrl: URL_TRON, enabled: true });
+  let service: () => Record<string, unknown>[] = () => [{ n: '3', other: '0' }];
+  p.pg.answer = (text) => {
+    if (text.includes('service_wallet') || text.includes('svc')) return service();
+    if (text.startsWith('SELECT count(*) AS n')) return [{ n: '12' }];
+    return [];
+  };
+  let r = await p.json('POST', '/api/projects/zenith/chains/tron/test');
+  assert.deepEqual([r.body.ok, r.body.watched, r.body.wallets, r.body.error, r.body.service, r.body.serviceError], [true, 12, 12, null, 3, null]);
+  const q = p.pg.queries.find((x) => x.text.includes('service_wallet'))!;
+  assert.ok(q.text.includes(`FROM (${defaultServiceSql('tron')}) s`));
+  assert.ok(q.text.includes('s."type"') && q.text.includes('s.address')); // both columns must exist
+  // the same READ ONLY wrapper and timeout as the other queries
+  const i = p.pg.queries.indexOf(q);
+  assert.deepEqual([p.pg.queries[i - 2]!.text, p.pg.queries[i - 1]!.text], ['BEGIN READ ONLY', 'SET LOCAL statement_timeout = 5000']);
+
+  // rows of an unknown type: a warning, the count stays
+  service = () => [{ n: '3', other: '1' }];
+  r = await p.json('POST', '/api/projects/zenith/chains/tron/test');
+  assert.deepEqual([r.body.ok, r.body.service], [true, 3]);
+  assert.match(r.body.serviceError, /^serviceSql: 1 row\(s\) without an address or with a type other than/);
+
+  // a failing service query does not fail the test, and its error is scrubbed
+  service = () => {
+    throw new Error(`relation "service_wallet" does not exist (${URL_TRON}, password s3cret-pass-XYZ)`);
+  };
+  r = await p.json('POST', '/api/projects/zenith/chains/tron/test');
+  assert.deepEqual([r.body.ok, r.body.error, r.body.service], [true, null, null]);
+  assert.match(r.body.serviceError, /^serviceSql: relation "service_wallet" does not exist/);
+  assert.ok(!JSON.stringify(r.body).includes('s3cret') && !JSON.stringify(r.body).includes('db.zenith.internal'), r.body.serviceError);
+
+  // off: not run
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { serviceSql: '' });
+  const before = p.pg.queries.length;
+  r = await p.json('POST', '/api/projects/zenith/chains/tron/test');
+  assert.deepEqual([r.body.ok, r.body.service, r.body.serviceError], [true, null, null]);
+  assert.ok(!p.pg.queries.slice(before).some((x) => x.text.includes('service_wallet')));
+  // no database URL: the old answer plus the empty service fields
+  r = await p.json('POST', '/api/projects/zenith/chains/ton/test');
+  assert.deepEqual(r.body, { ok: false, watched: null, wallets: null, error: 'no database URL is set for this chain', ms: 0, service: null, serviceError: null });
 });

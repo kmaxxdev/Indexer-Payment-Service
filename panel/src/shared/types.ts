@@ -108,6 +108,7 @@ export type ProjectChain = {
   databaseUrl: string | null; // masked ("postgres://••••last4"), null = not set
   sql: string; // the indexer's cold-load query
   walletsSql: string; // the panel's wallets query (columns: address, created_at, label, status)
+  serviceSql: string; // the indexer's service wallets query (columns: type, address); '' = off
   stream: string; // "<chain>:deposits:<slug>"
   pending: boolean; // changed since the indexer last started
 };
@@ -117,6 +118,7 @@ export type ProjectChainInput = {
   databaseUrl?: string | null; // plain; null = keep, '' = clear
   sql?: string;
   walletsSql?: string;
+  serviceSql?: string | null; // null = reset to the default, '' = off (unlike sql/walletsSql, where '' = default)
   stream?: string;
 };
 
@@ -136,7 +138,18 @@ export type ProjectDetail = ProjectSummary & {
 };
 export type ProjectCreated = { project: ProjectDetail; credentials: { token: string; dragonflyPassword: string } };
 
-export type ChainTest = { ok: boolean; watched: number | null; wallets: number | null; error: string | null; ms: number };
+// `ok`/`error` cover sql and walletsSql only; the service wallets query reports on its own (absent from
+// older servers): `service` = its row count (null when off or failed), `serviceError` = why it failed,
+// or a warning about rows whose type is not treasury|hotwallet|gaswallet or that have no address.
+export type ChainTest = {
+  ok: boolean;
+  watched: number | null;
+  wallets: number | null;
+  error: string | null;
+  ms: number;
+  service?: number | null;
+  serviceError?: string | null;
+};
 
 export type ConnectInfo = {
   // .env text for the project's payments service; secrets as placeholders <PROJECT_TOKEN>, <DRAGONFLY_PASSWORD>

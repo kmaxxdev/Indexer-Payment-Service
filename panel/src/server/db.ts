@@ -130,6 +130,8 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS deposits_tenant_id ON deposits(tenant, id);
   CREATE INDEX IF NOT EXISTS deposits_tenant_recorded ON deposits(tenant, recorded_at);
   `,
+  // 4: the indexer's service wallets query (TENANT_<id>_SERVICE_SQL): NULL = the default, '' = off
+  `ALTER TABLE project_chains ADD COLUMN service_sql TEXT;`,
 ];
 
 export function openDb(file: string): DB {

@@ -23,7 +23,7 @@
         "fromTokenAccount": "SrcAta",
         "toTokenAccount": "DstAta",
         "tokenAmount": 12.5,
-        "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+        "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
         "tokenStandard": "Fungible"
       },
       {

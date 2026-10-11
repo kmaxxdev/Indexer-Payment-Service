@@ -10,6 +10,9 @@
 //!   `<net>:last_event_at`             ms of the last emitted deposit
 //!   `<net>:bf:cursor:<addr>`          every event with lt ≤ this is processed (last completed walk)
 //!   `<net>:bf:walk:<addr>`            HASH {top, before, hold} of the walk under way (see detect.rs)
+//!   `<net>:bf:seen:<addr>`            what the pre-check saw before the last complete backfill walk
+//!                                     (owner lt, jetton wallet lt, first walked, verified; 30 d) —
+//!                                     see `registry::Seen`
 //!   `<net>:bf:sweep`                  last watched address the round-robin sweep visited
 //!   `<net>:bf:fail:<event_id>`        handling failures of one event, 7 d TTL
 //!   `<net>:bf:skipped`                ZSET event_id → ms: events given up on (operator review)
@@ -23,11 +26,14 @@ use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 
 use crate::detect::Walk;
+use crate::registry::Seen;
 
 pub const SEEN_TTL_SECS: u64 = 604_800;
 /// Members per SADD / ZADD / SMISMEMBER command.
 const CHUNK: usize = 1000;
 const JETTON_WALLET_TTL_SECS: u64 = 30 * 24 * 3600;
+/// An expired record only costs two walks of that account.
+const SEEN_RECORD_TTL_SECS: u64 = 30 * 24 * 3600;
 
 /// One detected deposit, already normalized. Field order = stream field order.
 #[derive(Clone, Debug, PartialEq)]
@@ -285,25 +291,50 @@ pub async fn set_last_subscribe_at(redis: &ConnectionManager, net: &str, ms: i64
     Ok(())
 }
 
-/// Per address: (cursor, a walk stopped half-way) — one pipelined round trip for a chunk.
-pub async fn walk_marks(redis: &ConnectionManager, net: &str, addrs: &[String]) -> anyhow::Result<Vec<(Option<u64>, bool)>> {
+/// What the backfill pre-check needs to know about one address from Dragonfly.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Marks {
+    /// Every event with lt ≤ this is processed.
+    pub cursor: Option<u64>,
+    /// A walk stopped half-way.
+    pub unfinished: bool,
+    /// The stamp of the last complete backfill walk.
+    pub seen: Option<Seen>,
+    /// The cached canonical USDT jetton wallet (raw), when resolved.
+    pub jw: Option<String>,
+}
+
+/// Per address: cursor, walk under way, seen record, cached jetton wallet — one pipelined round
+/// trip for a chunk.
+pub async fn walk_marks(redis: &ConnectionManager, net: &str, addrs: &[String]) -> anyhow::Result<Vec<Marks>> {
     if addrs.is_empty() {
         return Ok(Vec::new());
     }
     let mut con = redis.clone();
     let mut pipe = redis::pipe();
     for a in addrs {
-        pipe.get(format!("{net}:bf:cursor:{a}")).exists(format!("{net}:bf:walk:{a}"));
+        pipe.get(format!("{net}:bf:cursor:{a}"))
+            .exists(format!("{net}:bf:walk:{a}"))
+            .get(format!("{net}:bf:seen:{a}"))
+            .get(format!("{net}:jw:{a}"));
     }
     let flat: Vec<redis::Value> = pipe.query_async(&mut con).await?;
-    anyhow::ensure!(flat.len() == addrs.len() * 2, "pipeline answered {} of {}", flat.len(), addrs.len() * 2);
-    flat.chunks(2)
+    anyhow::ensure!(flat.len() == addrs.len() * 4, "pipeline answered {} of {}", flat.len(), addrs.len() * 4);
+    flat.chunks(4)
         .map(|p| {
             let cursor: Option<u64> = redis::from_redis_value(&p[0])?;
-            let walking: bool = redis::from_redis_value(&p[1])?;
-            Ok((cursor, walking))
+            let unfinished: bool = redis::from_redis_value(&p[1])?;
+            let seen: Option<String> = redis::from_redis_value(&p[2])?;
+            let jw: Option<String> = redis::from_redis_value(&p[3])?;
+            Ok(Marks { cursor, unfinished, seen: seen.as_deref().and_then(Seen::decode), jw: jw.as_deref().and_then(crate::tonapi::normalize) })
         })
         .collect()
+}
+
+pub async fn set_seen(redis: &ConnectionManager, net: &str, addr: &str, seen: &Seen) -> anyhow::Result<()> {
+    let mut con = redis.clone();
+    let _: () = con.set_ex(format!("{net}:bf:seen:{addr}"), seen.encode(), SEEN_RECORD_TTL_SECS).await?;
+    Ok(())
 }
 
 pub async fn get_cursor(redis: &ConnectionManager, net: &str, addr: &str) -> anyhow::Result<Option<u64>> {

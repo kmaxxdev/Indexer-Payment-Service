@@ -108,19 +108,38 @@ hub starts.
    hub dragonfly import --from 'redis://default:<pw>@<old sol dragonfly>'
    ```
    Repeat for each old Dragonfly. Keys that already exist are skipped and reported.
+   - **The TRON cursor (`tron:cursor:mainnet`) is the one that matters most.** Without it the hub's TRON
+     indexer starts at the current block and every deposit made while switching is lost. Take it from the
+     old shared TRON indexer's Dragonfly, the one all three projects read: `--match 'tron:*'`.
+   - A Dragonfly that also holds an app's own keys (settings, prices, sessions) is imported with
+     `--match` only, e.g. `--match '*:deposits:zenith' --match 'solana:*'`, never whole.
 4. **Stop the old TRON node resource.** Two java-tron must never open `/data/tron-node` at once. Then
    switch the node and the indexers on in the panel. The node starts on its existing database.
-5. **Point the projects at the hub.**
-   - `STREAM_DRAGONFLY_URL` = the project's ACL URL on `10.0.5.1:21640`.
-   - `INDEXER_ADMIN_TOKEN` = the project token. The indexer URLs (`10.0.5.1:20040`, `:2104x`) stay as they are.
+5. **Point the projects at the hub.** Only the stream connection moves; `DRAGONFLY_URL` stays on the
+   project's own Dragonfly (settings, prices and `PUBLISH` there would get NOPERM on the hub).
+   - `STREAM_DRAGONFLY_URL` = the project's ACL URL on `10.0.5.1:21640`, with no database number in the
+     path (`SELECT` is not allowed).
+   - `INDEXER_ADMIN_TOKEN` (and any `INDEXER_ADMIN_TOKEN_<NET>`) = the project token. It answers 403 on
+     `/status` and `/reload`: health checks that call them move to the panel.
+   - Indexer URLs: `http://10.0.5.1:20040` for TRON and `:2104x` for the others, or through the edge,
+     `http://10.0.5.1:21000/v1/<chain>`. A project whose TRON URL used port 21040 must change it.
+   - The tenant name stays the project slug (`INDEXER_TENANT=zenith`, not a code default); any other
+     stream name gets NOPERM.
    - The wallets' `TRON_HTTP_ENDPOINTS` = `https://hub.<domain>/tron-node`, with the same `X-Node-Token`.
+   - A consumer that creates its group at `$` (meridian's payments) skips whatever the hub wrote before
+     it first connects. If its stream was not imported, create the group first, as the project's user:
+     `XGROUP CREATE tron:deposits:meridian payments 0 MKSTREAM`.
 6. **Webhooks follow `HELIUS_WEBHOOK_URL` / `TONAPI_WEBHOOK_URL`.** The indexers re-register them on start.
+   Delete the old resources' webhooks at Helius and tonapi, or both keep being billed.
    Check each project in the panel (Overview: watched counts, Deposits), then delete the old resources.
 
-If step 3 is skipped:
-- the TRON indexer re-reads `TRON_INDEXER_BACKFILL_BLOCKS` (1500, about 75 min) back;
-- the EVM indexers can be started from a block with an `EVM_START_BLOCK` override;
-- the projects' payments drop duplicates by transaction id.
+If the cursors were not imported:
+- TRON starts at the current block. Set `TRON_START_BLOCK` (panel → tron-indexer → overrides) to the
+  last block the old indexer finished, or earlier, before its first start; remove it afterwards.
+- EVM: the same with `EVM_START_BLOCK`.
+- Solana and TON walk each address's recent history in their periodic backfill, so a short gap is
+  picked up.
+- Starting earlier than needed is safe: the projects' payments drop duplicates by transaction id.
 
 ## Development
 

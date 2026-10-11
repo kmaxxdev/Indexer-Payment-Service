@@ -257,6 +257,7 @@ const compOf = (c) => COMPONENT[c] ?? `${c}-indexer`;
 const PORT_OF = { tron: 21040, solana: 21041, ton: 21042, ethereum: 21043, bsc: 21044, polygon: 21045, base: 21046, arbitrum: 21047, optimism: 21048 };
 const defSql = (c) => `SELECT address FROM deposit_address WHERE network='${c}' AND status='ACTIVE'`;
 const defWSql = (c) => `SELECT address, "createdAt" AS created_at, label, status FROM deposit_address WHERE network='${c}'`;
+const defSvcSql = (c) => `SELECT "type", address FROM service_wallet WHERE network='${c}'`;
 
 // deterministic PRNG so the data stays the same between requests
 function rng(seed) {
@@ -291,6 +292,7 @@ const mkChain = (slug, chain, o = {}) => ({
   databaseUrl: null,
   sql: defSql(chain),
   walletsSql: defWSql(chain),
+  serviceSql: defSvcSql(chain),
   stream: `${chain}:deposits:${slug}`,
   pending: false,
   ...o,
@@ -465,9 +467,16 @@ async function projectsApi(req, res, path, query, m) {
     if (!c) return json(res, 404, { error: 'not_found', message: 'unknown chain' });
     if (cm[2]) {
       await new Promise((r) => setTimeout(r, 400));
-      if (!c.databaseUrl) return json(res, 200, { ok: false, watched: null, wallets: null, error: 'no database URL set', ms: 1 });
-      if (c.databaseUrl.includes('down')) return json(res, 200, { ok: false, watched: 0, wallets: null, error: 'connect ECONNREFUSED 10.0.5.7:5432', ms: 5004 });
-      return json(res, 200, { ok: true, watched: walletsOf(p.slug, c.chain).length - 3, wallets: walletsOf(p.slug, c.chain).length, error: null, ms: 38 });
+      if (!c.databaseUrl) return json(res, 200, { ok: false, watched: null, wallets: null, error: 'no database URL set', ms: 1, service: null, serviceError: null });
+      if (c.databaseUrl.includes('down'))
+        return json(res, 200, { ok: false, watched: 0, wallets: null, error: 'connect ECONNREFUSED 10.0.5.7:5432', ms: 5004, service: null, serviceError: 'serviceSql: connect ECONNREFUSED 10.0.5.7:5432' });
+      // the service query: off → not run; the polaris database has no service_wallet table (a warning only)
+      const svc = !c.serviceSql
+        ? { service: null, serviceError: null }
+        : p.slug === 'polaris' && c.serviceSql.includes('service_wallet')
+          ? { service: null, serviceError: 'serviceSql: relation "service_wallet" does not exist' }
+          : { service: 3, serviceError: null };
+      return json(res, 200, { ok: true, watched: walletsOf(p.slug, c.chain).length - 3, wallets: walletsOf(p.slug, c.chain).length, error: null, ms: 38, ...svc });
     }
     const b = await readBody(req);
     console.log('chain', p.slug, cm[1], JSON.stringify(b));
@@ -483,6 +492,9 @@ async function projectsApi(req, res, path, query, m) {
     if (typeof b.enabled === 'boolean') c.enabled = b.enabled;
     if (typeof b.databaseUrl === 'string') c.databaseUrl = b.databaseUrl === '' ? null : `${b.databaseUrl.split(':')[0]}://••••${b.databaseUrl.slice(-4)}`;
     for (const k of ['sql', 'walletsSql', 'stream']) if (typeof b[k] === 'string') c[k] = b[k];
+    // serviceSql: null = the default, '' (or blanks) = off
+    if (b.serviceSql === null) c.serviceSql = defSvcSql(c.chain);
+    else if (typeof b.serviceSql === 'string') c.serviceSql = b.serviceSql.trim() === '' ? '' : b.serviceSql.trim();
     c.pending = true;
     markPending(compOf(c.chain));
     return json(res, 200, detail(p));

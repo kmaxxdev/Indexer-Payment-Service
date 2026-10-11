@@ -26,7 +26,7 @@ pub const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
 pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 
-pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA";
+pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 pub const USDT_MINT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 
 /// Every emitted deposit was read back with `getTransaction` at `finalized` commitment (a block
@@ -350,6 +350,17 @@ mod tests {
 
     fn watched_only(a: &str) -> bool {
         a == WATCHED
+    }
+
+    /// The canonical mainnet mints (Circle USDC, Tether USDT). A wrong mint is still a valid
+    /// pubkey, so nothing else catches a typo here: every USDC deposit would be ignored.
+    #[test]
+    fn pins_the_canonical_mints() {
+        assert_eq!(USDC_MINT, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        assert_eq!(USDT_MINT, "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");
+        assert!(is_valid_pubkey(USDC_MINT) && is_valid_pubkey(USDT_MINT));
+        assert_eq!(token_by_mint("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"), Some(("USDC", 6)));
+        assert_eq!(token_by_mint("EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA"), None);
     }
 
     #[test]

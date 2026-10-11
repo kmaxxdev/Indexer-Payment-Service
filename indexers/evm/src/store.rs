@@ -45,3 +45,15 @@ where
     }
     Ok((seen, invalid))
 }
+
+/// Run a tenant's service-wallet query (`TENANT_<id>_SERVICE_SQL`): column 1 the wallet type,
+/// column 2 its address, both text. A NULL or non-text value (or a missing second column) comes
+/// back as None, for the caller to count and skip. Service wallets are a handful per project, so
+/// the rows are fetched whole.
+pub async fn fetch_service(pg: &PgPool, query: &str) -> anyhow::Result<Vec<(Option<String>, Option<String>)>> {
+    let rows = sqlx::query(query).fetch_all(pg).await?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.try_get::<Option<String>, _>(0).ok().flatten(), r.try_get::<Option<String>, _>(1).ok().flatten()))
+        .collect())
+}

@@ -31,6 +31,7 @@ export const CHAIN_META: Record<ChainId, Meta> = {
 
 export const defaultSql = (c: ChainId) => `SELECT address FROM deposit_address WHERE network='${c}' AND status='ACTIVE'`;
 export const defaultWalletsSql = (c: ChainId) => `SELECT address, "createdAt" AS created_at, label, status FROM deposit_address WHERE network='${c}'`;
+export const defaultServiceSql = (c: ChainId) => `SELECT "type", address FROM service_wallet WHERE network='${c}'`;
 export const defaultStream = (c: ChainId, slug: string) => `${c}:deposits:${slug}`;
 
 /** Project slug (= tenant name, stream suffix, Dragonfly ACL user). */

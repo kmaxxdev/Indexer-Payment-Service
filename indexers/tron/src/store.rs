@@ -46,3 +46,19 @@ where
     }
     Ok((seen, invalid))
 }
+
+/// Run a tenant's service-wallet query (`TENANT_<id>_SERVICE_SQL`): column 1 = the wallet type,
+/// column 2 = its base58 address, any further columns ignored. Returns `(type, address)` per row,
+/// None where a value is NULL or not text (the caller counts those as skipped). Service wallets
+/// are a handful of rows per project, so they are collected rather than streamed in batches.
+pub async fn fetch_service_rows(pg: &PgPool, query: &str) -> anyhow::Result<Vec<(Option<String>, Option<String>)>> {
+    let mut rows = sqlx::query(query).fetch(pg);
+    let mut out = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        out.push((
+            row.try_get::<Option<String>, _>(0).ok().flatten(),
+            row.try_get::<Option<String>, _>(1).ok().flatten(),
+        ));
+    }
+    Ok(out)
+}

@@ -22,7 +22,9 @@ const USAGE = `usage:
   hub project import <slug> --chain tron:2 --chain solana:0 … [--db-url-env VAR] [--name N]
                              create the project if needed (credentials printed once) and its chain
                              rows with these tenant ids; the database URL is read from env VAR
-                             (never from the command line) and enables the chains
+                             (never from the command line) and enables the chains; new rows get the
+                             default SQL (cold-load, wallets, service wallets) and stream, existing
+                             rows keep theirs (change them in the panel)
   hub dragonfly import (--from <redis-url> | --from-env VAR) [--match 'tron:*' …] [--dry-run] [--replace]
                              copy keys into the shared Dragonfly (SCAN + DUMP + RESTORE); existing keys
                              are skipped and listed unless --replace

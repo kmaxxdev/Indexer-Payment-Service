@@ -1,6 +1,6 @@
-import { type Accessor, createSignal, Index, Show } from 'solid-js';
+import { type Accessor, createSignal, Index, type JSX, Show } from 'solid-js';
 import { api, type ChainTest, type ProjectChain, type ProjectChainInput } from '../api';
-import { CHAIN_META, defaultSql, defaultStream, defaultWalletsSql } from '../chains';
+import { CHAIN_META, defaultServiceSql, defaultSql, defaultStream, defaultWalletsSql } from '../chains';
 import { fmtInt } from '../format';
 import { t } from '../i18n';
 import { ActionButton, confirmAction, ErrorNote, Spinner, Switch, ToneBadge, toast, toastErr } from '../ui';
@@ -42,6 +42,18 @@ function ChainCard(props: { ctx: ProjectCtx; pc: Accessor<ProjectChain> }) {
     setDraft(d);
   };
   const val = (k: 'sql' | 'walletsSql' | 'stream') => draft()[k] ?? pc()[k];
+  // serviceSql: absent = the saved value, null = back to the default, '' = off
+  const svcDef = () => defaultServiceSql(pc().chain);
+  const svc = () => {
+    const d = draft().serviceSql;
+    return d === undefined ? pc().serviceSql : (d ?? svcDef());
+  };
+  const putSvc = (v: string | null) => {
+    const saved = pc().serviceSql;
+    const same = v === null ? saved === svcDef() : v === saved || (v.trim() === '' && saved === '');
+    put('serviceSql', same ? undefined : v);
+  };
+  const svcToggle = (on: boolean) => putSvc(on ? (pc().serviceSql !== '' ? pc().serviceSql : null) : '');
 
   const discard = () => {
     setDraft({});
@@ -210,6 +222,16 @@ function ChainCard(props: { ctx: ProjectCtx; pc: Accessor<ProjectChain> }) {
             def={defaultWalletsSql(pc().chain)}
             onInput={(v) => put('walletsSql', v, pc().walletsSql)}
           />
+          <SqlField
+            label={t('pj_service_sql')}
+            hint={t('pj_service_sql_hint')}
+            value={svc()}
+            def={svcDef()}
+            placeholder={t('pj_service_off')}
+            onInput={putSvc}
+            onReset={() => putSvc(null)}
+            toggle={<Switch checked={svc().trim() !== ''} label={svc().trim() !== '' ? t('enabled') : t('disabled')} onChange={svcToggle} />}
+          />
 
           <div>
             <span class="label">{t('pj_stream')}</span>
@@ -268,18 +290,35 @@ function ChainCard(props: { ctx: ProjectCtx; pc: Accessor<ProjectChain> }) {
   );
 }
 
-function SqlField(props: { label: string; hint?: string; value: string; def: string; onInput: (v: string) => void }) {
+function SqlField(props: {
+  label: string;
+  hint?: string;
+  value: string;
+  def: string;
+  onInput: (v: string) => void;
+  onReset?: () => void;
+  placeholder?: string;
+  toggle?: JSX.Element;
+}) {
   return (
     <div>
       <div class="mb-1 flex items-end gap-2">
         <span class="label mb-0 flex-1">{props.label}</span>
         <Show when={props.value.trim() !== props.def}>
-          <button class="btn btn-ghost btn-sm" onClick={() => props.onInput(props.def)}>
+          <button class="btn btn-ghost btn-sm" onClick={() => (props.onReset ? props.onReset() : props.onInput(props.def))}>
             ↺ {t('pj_reset_default')}
           </button>
         </Show>
+        {props.toggle}
       </div>
-      <textarea class="input mono min-h-16 text-[12px] leading-5" rows={2} spellcheck={false} value={props.value} onInput={(e) => props.onInput(e.currentTarget.value)} />
+      <textarea
+        class="input mono min-h-16 text-[12px] leading-5"
+        rows={2}
+        spellcheck={false}
+        placeholder={props.placeholder}
+        value={props.value}
+        onInput={(e) => props.onInput(e.currentTarget.value)}
+      />
       <Show when={props.hint}>
         <span class="muted mt-0.5 block text-[11px]">{props.hint}</span>
       </Show>
@@ -297,11 +336,18 @@ function TestResult(props: { r: ChainTest }) {
       <Show when={props.r.wallets !== null}>
         <span>· {t('pj_test_wallets', { n: fmtInt(props.r.wallets) })}</span>
       </Show>
+      <Show when={props.r.service !== null}>
+        <span>· {t('pj_test_service', { n: fmtInt(props.r.service) })}</span>
+      </Show>
       <Show when={props.r.ms !== null}>
         <span class="muted">· {props.r.ms} ms</span>
       </Show>
       <Show when={props.r.error}>
         <span class="mono w-full break-all text-red-600 dark:text-red-400">{props.r.error}</span>
+      </Show>
+      {/* the service query never fails the test: its error is a warning */}
+      <Show when={props.r.serviceError}>
+        <span class="mono w-full break-all text-amber-700 dark:text-amber-400">{props.r.serviceError}</span>
       </Show>
     </span>
   );

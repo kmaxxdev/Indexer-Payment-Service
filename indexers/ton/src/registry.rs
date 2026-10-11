@@ -419,19 +419,98 @@ pub fn select_hot(recent: &[(String, i64)], now_ms: i64, window_ms: i64, unsubsc
     out
 }
 
+/// What the bulk raw-account pre-check saw for one deposit address: its own
+/// `last_transaction_lt` and that of its canonical USDT jetton wallet (`None` = the jetton wallet
+/// is not resolved yet, so it was not asked). `0` = no transaction ever (`nonexist`).
+///
+/// The jetton wallet is part of the stamp because a USDT transfer sent with
+/// `forward_ton_amount = 0` leaves no transaction at the owner at all — only the jetton wallet
+/// changes (it is deployed by the very first one). The deposit itself is still read from the
+/// **owner's** events (tonapi lists the transfer there with the same action index as always), so
+/// the emitted `(txid, log_index)` stays the one payments already dedupes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub owner: u64,
+    pub jw: Option<u64>,
+}
+
+/// A walk that completed after the pre-check saw `stamp` (`<net>:bf:seen:<addr>`). `first_ms` =
+/// when that stamp was first walked; `verified` = a later complete walk, at least [`SETTLE_MS`]
+/// after `first_ms`, saw the same stamp — only then is the stamp trusted to mean "nothing new"
+/// (tonapi's event index may lag the raw account state a little, so one walk right after the
+/// transaction could miss an event that is not indexed yet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub stamp: Stamp,
+    pub first_ms: i64,
+    pub verified: bool,
+}
+
+/// How long after a stamp is first walked a second complete walk may confirm it (see [`Seen`]).
+pub const SETTLE_MS: i64 = 120_000;
+
+impl Seen {
+    /// `<owner_lt>:<jw_lt or ->:<first_ms>:<0|1>`.
+    pub fn encode(&self) -> String {
+        let jw = self.stamp.jw.map_or_else(|| "-".to_string(), |v| v.to_string());
+        format!("{}:{jw}:{}:{}", self.stamp.owner, self.first_ms, u8::from(self.verified))
+    }
+
+    /// `None` on anything unexpected (the account is then walked and the record rewritten).
+    pub fn decode(s: &str) -> Option<Seen> {
+        let mut it = s.split(':');
+        let owner = it.next()?.parse().ok()?;
+        let jw = match it.next()? {
+            "-" => None,
+            v => Some(v.parse().ok()?),
+        };
+        let first_ms = it.next()?.parse().ok()?;
+        let verified = match it.next()? {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Seen { stamp: Stamp { owner, jw }, first_ms, verified })
+    }
+
+    /// The record to store after a complete walk that followed a pre-check which saw `stamp` at
+    /// `now_ms`: the same stamp walked again at least [`SETTLE_MS`] after it was first walked is
+    /// verified; a new stamp starts over.
+    pub fn after_walk(prev: Option<&Seen>, stamp: Stamp, now_ms: i64) -> Seen {
+        match prev {
+            Some(p) if p.stamp == stamp => Seen { stamp, first_ms: p.first_ms, verified: p.verified || now_ms - p.first_ms >= SETTLE_MS },
+            _ => Seen { stamp, first_ms: now_ms, verified: false },
+        }
+    }
+}
+
 /// Whether an account's events must be read, from the bulk raw-account answer.
-/// `last_lt`: the account's `last_transaction_lt` (`Some(0)` = no transaction ever, `None` = not in
-/// the answer); `cursor`: every event with lt ≤ it is processed; `unfinished`: a walk stopped
-/// half-way. Only "nothing happened since the cursor" is skipped — when in doubt, walk.
-pub fn needs_walk(last_lt: Option<u64>, cursor: Option<u64>, unfinished: bool) -> bool {
+/// `now`: what the pre-check saw (`None` = the owner, or its resolved jetton wallet, is missing
+/// from the answer, or the pre-check failed); `cursor`: every event with lt ≤ it is processed;
+/// `unfinished`: a walk stopped half-way; `seen`: the stamp of the last complete backfill walk.
+/// Only "nothing happened since" is skipped — when in doubt, walk.
+///
+/// The owner's `last_transaction_lt` is never compared with the cursor directly: the cursor holds
+/// event lts (the lt of a trace's first transaction, e.g. the sender's), which are below the
+/// owner's own transaction in that trace, so such a comparison would walk every used account on
+/// every pass. The cursor only short-cuts the legacy case (no jetton wallet activity, nothing
+/// above the cursor).
+pub fn needs_walk(now: Option<Stamp>, cursor: Option<u64>, unfinished: bool, seen: Option<&Seen>) -> bool {
     if unfinished {
         return true;
     }
-    match last_lt {
-        None => true,
-        Some(0) => false,
-        Some(lt) => cursor.is_none_or(|c| lt > c),
+    let Some(now) = now else { return true };
+    if seen.is_some_and(|s| s.verified && s.stamp == now) {
+        return false;
     }
+    let jw_quiet = now.jw.is_none_or(|lt| lt == 0);
+    if now.owner == 0 && jw_quiet {
+        return false; // never used (or the jetton wallet not resolved yet: owner-only, as before)
+    }
+    !(jw_quiet && cursor.is_some_and(|c| now.owner <= c))
 }
 
 #[cfg(test)]
@@ -551,15 +630,73 @@ mod tests {
         assert_eq!(select_hot(&recent, now, 3_600_000, &[], 10, watched), vec![a(1)]);
     }
 
+    fn st(owner: u64, jw: Option<u64>) -> Option<Stamp> {
+        Some(Stamp { owner, jw })
+    }
+
     #[test]
     fn precheck_skips_only_accounts_with_nothing_new() {
-        assert!(!needs_walk(Some(0), None, false), "never used: nothing to read");
-        assert!(needs_walk(Some(5), None, false), "used, never walked");
-        assert!(needs_walk(Some(9), Some(5), false), "new transaction since the cursor");
-        assert!(!needs_walk(Some(5), Some(5), false));
-        assert!(!needs_walk(Some(4), Some(5), false));
-        assert!(needs_walk(Some(5), Some(5), true), "a walk stopped half-way resumes");
-        assert!(needs_walk(None, Some(5), false), "missing from the answer: walk");
+        assert!(!needs_walk(st(0, None), None, false, None), "never used, jetton wallet not resolved: owner-only as before");
+        assert!(!needs_walk(st(0, Some(0)), None, false, None), "never used, jetton wallet never deployed: nothing to read");
+        assert!(needs_walk(st(5, Some(0)), None, false, None), "used, never walked");
+        assert!(needs_walk(st(9, None), Some(5), false, None), "owner lt above the cursor");
+        assert!(!needs_walk(st(5, None), Some(5), false, None));
+        assert!(!needs_walk(st(4, Some(0)), Some(5), false, None));
+        assert!(needs_walk(st(5, None), Some(5), true, None), "a walk stopped half-way resumes");
+        assert!(needs_walk(None, Some(5), false, None), "missing from the answer: walk");
+    }
+
+    #[test]
+    fn a_usdt_transfer_without_forward_ton_to_a_never_used_address_is_walked() {
+        // H2: forward_ton_amount = 0 leaves the owner without any transaction (lt 0); only the
+        // jetton wallet is deployed. The old owner-only check skipped it forever.
+        assert!(needs_walk(st(0, Some(42)), None, false, None));
+        // the same on a used address whose own lt is at/below the cursor
+        assert!(needs_walk(st(5, Some(42)), Some(5), false, None));
+        // once walked twice SETTLE_MS apart with the same stamp, it is quiet again
+        let first = Seen::after_walk(None, Stamp { owner: 0, jw: Some(42) }, 1_000);
+        assert!(needs_walk(st(0, Some(42)), Some(7), false, Some(&first)), "first walk not trusted yet");
+        let second = Seen::after_walk(Some(&first), Stamp { owner: 0, jw: Some(42) }, 1_000 + SETTLE_MS);
+        assert!(!needs_walk(st(0, Some(42)), Some(7), false, Some(&second)));
+        // another USDT deposit moves the jetton wallet: walked again
+        assert!(needs_walk(st(0, Some(43)), Some(7), false, Some(&second)));
+    }
+
+    #[test]
+    fn a_used_account_is_not_walked_every_pass() {
+        // Item 16: the cursor (trace lt 100) is always below the owner's own lt (105) for an
+        // incoming transfer; the stored stamp, not the cursor, decides.
+        let s = Stamp { owner: 105, jw: Some(0) };
+        assert!(needs_walk(Some(s), Some(100), false, None), "no record yet");
+        let first = Seen::after_walk(None, s, 10_000);
+        assert!(!first.verified);
+        assert!(needs_walk(Some(s), Some(100), false, Some(&first)), "walked once: confirm after the settle time");
+        let early = Seen::after_walk(Some(&first), s, 10_000 + SETTLE_MS - 1);
+        assert!(!early.verified, "a second walk too soon does not verify");
+        let later = Seen::after_walk(Some(&early), s, 10_000 + SETTLE_MS);
+        assert!(later.verified && later.first_ms == 10_000);
+        assert!(!needs_walk(Some(s), Some(100), false, Some(&later)), "verified: skipped");
+        assert!(needs_walk(Some(Stamp { owner: 110, jw: Some(0) }), Some(100), false, Some(&later)), "a new transaction: walked");
+        assert!(needs_walk(Some(s), Some(100), true, Some(&later)), "unfinished walk still resumes");
+        assert!(needs_walk(None, Some(100), false, Some(&later)), "pre-check failed: walk");
+        // a newly resolved jetton wallet changes the stamp: one more confirming round
+        assert!(needs_walk(Some(Stamp { owner: 105, jw: None }), Some(100), false, Some(&later)));
+        // a new stamp starts over
+        let reset = Seen::after_walk(Some(&later), Stamp { owner: 110, jw: Some(0) }, 999_999);
+        assert_eq!((reset.first_ms, reset.verified), (999_999, false));
+    }
+
+    #[test]
+    fn seen_records_round_trip() {
+        for s in [
+            Seen { stamp: Stamp { owner: 0, jw: None }, first_ms: 0, verified: false },
+            Seen { stamp: Stamp { owner: 51_234_567_000_001, jw: Some(49_000_000_000_003) }, first_ms: 1_800_000_000_000, verified: true },
+        ] {
+            assert_eq!(Seen::decode(&s.encode()), Some(s));
+        }
+        for bad in ["", "1", "1:2:3", "1:2:3:2", "x:-:3:0", "1:-:3:0:9"] {
+            assert_eq!(Seen::decode(bad), None, "{bad}");
+        }
     }
 
     #[test]

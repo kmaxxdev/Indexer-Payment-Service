@@ -15,7 +15,7 @@ import type { ChainId, ConnectInfo, ProjectChain, ProjectChainInput, ProjectCrea
 export const SLUG_RE = /^[a-z][a-z0-9]{1,31}$/;
 /** Tenant ids are 0..63 per chain (the overlay unsets TENANT_<n>_* over that range). */
 export const MAX_TENANT_ID = 63;
-const TENANT_KEYS = ['NAME', 'DATABASE_URL', 'SQL', 'STREAM', 'TOKEN_SHA256'] as const;
+const TENANT_KEYS = ['NAME', 'DATABASE_URL', 'SQL', 'SERVICE_SQL', 'STREAM', 'TOKEN_SHA256'] as const;
 const MAX_SQL = 8000;
 const MAX_URL = 2048;
 
@@ -24,6 +24,14 @@ export function defaultSql(chain: ChainId): string {
 }
 export function defaultWalletsSql(chain: ChainId): string {
   return `SELECT address, "createdAt" AS created_at, label, status FROM deposit_address WHERE network='${chain}'`;
+}
+/**
+ * The indexer's service wallets query (TENANT_<id>_SERVICE_SQL): rows (type, address), type one of
+ * treasury|hotwallet|gaswallet, loaded at boot and on every reload so the service groups survive a
+ * restart. Stored per chain as NULL = this default, '' = off (the key is unset), anything else = custom.
+ */
+export function defaultServiceSql(chain: ChainId): string {
+  return `SELECT "type", address FROM service_wallet WHERE network='${chain}'`;
 }
 export function defaultStream(chain: ChainId, slug: string): string {
   return `${chain}:deposits:${slug}`;
@@ -54,6 +62,7 @@ type ChainRow = {
   database_url_enc: string | null;
   sql: string | null;
   wallets_sql: string | null;
+  service_sql: string | null; // NULL = defaultServiceSql, '' = off
   stream: string | null;
   updated_at: string;
 };
@@ -159,7 +168,10 @@ export class ProjectService {
   }
 
   /** Everything the server needs to query a chain's Postgres (never sent to the browser). */
-  chainConfig(slug: string, chainRaw: string): { projectId: number; chain: ChainId; enabled: boolean; url: string | null; sql: string; walletsSql: string; tenantId: number | null } {
+  chainConfig(
+    slug: string,
+    chainRaw: string,
+  ): { projectId: number; chain: ChainId; enabled: boolean; url: string | null; sql: string; walletsSql: string; serviceSql: string; tenantId: number | null } {
     const p = this.row(slug);
     const chain = this.chainId(chainRaw);
     const r = this.chainRow(p.id, chain);
@@ -170,6 +182,7 @@ export class ProjectService {
       url: r ? this.decryptUrl(r, slug) : null,
       sql: r?.sql ?? defaultSql(chain),
       walletsSql: r?.wallets_sql ?? defaultWalletsSql(chain),
+      serviceSql: r?.service_sql ?? defaultServiceSql(chain), // '' = off
       tenantId: r?.tenant_id ?? null,
     };
   }
@@ -217,6 +230,7 @@ export class ProjectService {
         databaseUrl: r ? maskDbUrl(this.decryptUrl(r, p.slug)) : null,
         sql: r?.sql ?? defaultSql(chain),
         walletsSql: r?.wallets_sql ?? defaultWalletsSql(chain),
+        serviceSql: r?.service_sql ?? defaultServiceSql(chain),
         stream: r?.stream ?? defaultStream(chain, p.slug),
         pending: this.pendingFor(component, p.slug),
       };
@@ -232,9 +246,10 @@ export class ProjectService {
   // ── tenants overlay ──
   /**
    * The tenants layer of an indexer's overlay ('' = unset), or null for a component without a
-   * chain: TENANT_IDS + TENANT_<id>_NAME|DATABASE_URL|SQL|STREAM|TOKEN_SHA256 for every enabled chain
-   * row of every enabled project, unset for every other TENANT_<n>_* (n 0..63), and the crate's
-   * prefixed variants (SOL_/TON_/EVM_TENANT_*, which would win) unset too.
+   * chain: TENANT_IDS + TENANT_<id>_NAME|DATABASE_URL|SQL|SERVICE_SQL|STREAM|TOKEN_SHA256 for every
+   * enabled chain row of every enabled project (SERVICE_SQL '' = unset when the project switched it
+   * off), unset for every other TENANT_<n>_* (n 0..63), and the crate's prefixed variants
+   * (SOL_/TON_/EVM_TENANT_*, which would win) unset too.
    */
   tenantEnv(componentId: string): Record<string, string> | null {
     const def = getComponent(componentId);
@@ -256,6 +271,7 @@ export class ProjectService {
       env[`TENANT_${id}_NAME`] = r.slug;
       env[`TENANT_${id}_DATABASE_URL`] = url;
       env[`TENANT_${id}_SQL`] = r.sql ?? defaultSql(def.chain);
+      env[`TENANT_${id}_SERVICE_SQL`] = r.service_sql ?? defaultServiceSql(def.chain);
       env[`TENANT_${id}_STREAM`] = r.stream ?? defaultStream(def.chain, r.slug);
       env[`TENANT_${id}_TOKEN_SHA256`] = r.token_hash ?? '';
     }
@@ -454,7 +470,7 @@ export class ProjectService {
     const p = this.row(slug);
     const chain = this.chainId(chainRaw);
     const o = input as Record<string, unknown>;
-    const allowed = ['enabled', 'tenantId', 'databaseUrl', 'sql', 'walletsSql', 'stream'];
+    const allowed = ['enabled', 'tenantId', 'databaseUrl', 'sql', 'walletsSql', 'serviceSql', 'stream'];
     for (const k of Object.keys(o)) if (!allowed.includes(k)) throw new HttpError(400, 'bad_field', `unknown field ${k}`);
     const str = (k: string): string | undefined => {
       const v = o[k];
@@ -526,6 +542,21 @@ export class ProjectService {
     const sql = sqlField('sql', prev?.sql ?? null, defaultSql(chain));
     const walletsSql = sqlField('walletsSql', prev?.wallets_sql ?? null, defaultWalletsSql(chain));
 
+    // serviceSql has three states, unlike sql/walletsSql (where '' and null mean the default / keep):
+    // undefined = keep, null = reset to the default (stored NULL), '' = off (stored ''), else custom.
+    let serviceSql = prev?.service_sql ?? null;
+    if (o.serviceSql !== undefined) {
+      const def = defaultServiceSql(chain);
+      let next: string | null = null;
+      if (o.serviceSql !== null) {
+        if (typeof o.serviceSql !== 'string') throw new HttpError(400, 'bad_field', 'serviceSql must be a string or null');
+        const v = normalizeSql('serviceSql', o.serviceSql);
+        next = v === def ? null : v;
+      }
+      if ((next ?? def) !== (serviceSql ?? def)) changed.push('serviceSql');
+      serviceSql = next;
+    }
+
     let stream = prev?.stream ?? null;
     const rawStream = str('stream');
     if (rawStream !== undefined) {
@@ -539,13 +570,13 @@ export class ProjectService {
     const { changed: components } = this.tracked(slug, () =>
       this.db
         .prepare(
-          `INSERT INTO project_chains (project_id, chain, enabled, tenant_id, database_url_enc, sql, wallets_sql, stream, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO project_chains (project_id, chain, enabled, tenant_id, database_url_enc, sql, wallets_sql, service_sql, stream, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(project_id, chain) DO UPDATE SET enabled = excluded.enabled, tenant_id = excluded.tenant_id,
              database_url_enc = excluded.database_url_enc, sql = excluded.sql, wallets_sql = excluded.wallets_sql,
-             stream = excluded.stream, updated_at = excluded.updated_at`,
+             service_sql = excluded.service_sql, stream = excluded.stream, updated_at = excluded.updated_at`,
         )
-        .run(p.id, chain, enabled ? 1 : 0, tenantId, urlEnc, sql, walletsSql, stream, now()),
+        .run(p.id, chain, enabled ? 1 : 0, tenantId, urlEnc, sql, walletsSql, serviceSql, stream, now()),
     );
     if (changed.includes('databaseUrl')) this.pools?.closeChain(p.id, chain);
     return { changed, components };
@@ -573,7 +604,11 @@ export class ProjectService {
     throw new HttpError(400, 'bad_request', "what must be 'token' or 'dragonfly'");
   }
 
-  /** CLI import: the project's chain rows with fixed tenant ids (an existing row must have the same id). */
+  /**
+   * CLI import: the project's chain rows with fixed tenant ids (an existing row must have the same id).
+   * The SQL fields (sql, walletsSql, serviceSql) and the stream are not passed: a new row gets the
+   * defaults, an existing row keeps what it has.
+   */
   importChains(slug: string, chains: { chain: string; tenantId: number }[], databaseUrl: string | null): { chain: ChainId; tenantId: number; enabled: boolean }[] {
     const out: { chain: ChainId; tenantId: number; enabled: boolean }[] = [];
     this.tx(() => {

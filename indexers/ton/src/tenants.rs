@@ -10,11 +10,14 @@
 //! - `TENANT_IDS=0,1,…` → for each id `TENANT_<id>_NAME` (required), `TENANT_<id>_DATABASE_URL`
 //!   (required), `TENANT_<id>_SQL` (default [`DEFAULT_SQL`]), `TENANT_<id>_STREAM` (default
 //!   `ton:deposits:<name>`), `TENANT_<id>_TOKEN_SHA256` (optional: the project token's sha256, 64
-//!   lowercase hex; that token may only use this tenant's watch routes, see `auth.rs`).
+//!   lowercase hex; that token may only use this tenant's watch routes, see `auth.rs`),
+//!   `TENANT_<id>_SERVICE_SQL` (optional: rows `(type, address)` merged into the service-wallet
+//!   groups at every load, see [`sort_service_row`]; unset or empty = none).
 //! - `TENANT_IDS` unset → the single-tenant setup this service always had: name
 //!   `TENANT_0_NAME` (default `appzenith`), database `TENANT_0_DATABASE_URL` / `DATABASE_URL`,
-//!   SQL `TON_TENANT_0_SQL`, stream `TON_TENANT_0_STREAM` (default `ton:deposits:appzenith`) —
-//!   SQL and stream prefixed-only, as before; `TENANT_0_TOKEN_SHA256` as in the multi-tenant setup. Without any database URL: zero tenants (boots,
+//!   SQL `TON_TENANT_0_SQL`, service SQL `TON_TENANT_0_SERVICE_SQL`, stream `TON_TENANT_0_STREAM`
+//!   (default `ton:deposits:appzenith`) — SQL, service SQL and stream prefixed-only, as before;
+//!   `TENANT_0_TOKEN_SHA256` as in the multi-tenant setup. Without any database URL: zero tenants (boots,
 //!   serves `/health`, emits nothing).
 //!
 //! Fail-closed: a degenerate `TENANT_IDS`, a missing required key, duplicate ids / names / streams,
@@ -39,6 +42,8 @@ pub struct TenantCfg {
     pub name: String,
     pub database_url: String,
     pub sql: String,
+    /// The service-wallet SQL (`TENANT_<id>_SERVICE_SQL`); None = the groups come from `/watch` only.
+    pub service_sql: Option<String>,
     pub stream: String,
     /// sha256 of the project token (`TENANT_<id>_TOKEN_SHA256`); None = no project token.
     pub token_sha256: Option<TokenHash>,
@@ -87,9 +92,10 @@ pub fn parse_tenants(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<(Ve
         let database_url = pref(get, &format!("TENANT_{id}_DATABASE_URL"))
             .ok_or_else(|| anyhow::anyhow!("TENANT_{id}_DATABASE_URL is required (TENANT_IDS lists {id})"))?;
         let sql = pref(get, &format!("TENANT_{id}_SQL")).unwrap_or_else(|| DEFAULT_SQL.to_string());
+        let service_sql = pref(get, &format!("TENANT_{id}_SERVICE_SQL"));
         let stream = pref(get, &format!("TENANT_{id}_STREAM")).unwrap_or_else(|| format!("ton:deposits:{name}"));
         let token_sha256 = token(get, &[&format!("TON_TENANT_{id}_TOKEN_SHA256"), &format!("TENANT_{id}_TOKEN_SHA256")])?;
-        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256 });
+        tenants.push(TenantCfg { id: *id, name, database_url, sql, service_sql, stream, token_sha256 });
     }
     check_unique(&tenants)?;
     let default_id = if ids.contains(&0) {
@@ -104,11 +110,12 @@ pub fn parse_tenants(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<(Ve
 /// `TENANT_IDS` unset: exactly the old single-tenant keys, or zero tenants without a database.
 fn legacy(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
     let sql = first(get, &["TON_TENANT_0_SQL"]);
+    let service_sql = first(get, &["TON_TENANT_0_SERVICE_SQL"]);
     let stream = first(get, &["TON_TENANT_0_STREAM"]);
     let Some(database_url) = first(get, &["TON_TENANT_0_DATABASE_URL", "TENANT_0_DATABASE_URL", "DATABASE_URL"]) else {
         anyhow::ensure!(
-            sql.is_none() && stream.is_none(),
-            "TON_TENANT_0_SQL / TON_TENANT_0_STREAM is set but no database url (TON_TENANT_0_DATABASE_URL / TENANT_0_DATABASE_URL / DATABASE_URL) — fail-closed"
+            sql.is_none() && service_sql.is_none() && stream.is_none(),
+            "TON_TENANT_0_SQL / TON_TENANT_0_SERVICE_SQL / TON_TENANT_0_STREAM is set but no database url (TON_TENANT_0_DATABASE_URL / TENANT_0_DATABASE_URL / DATABASE_URL) — fail-closed"
         );
         return Ok((Vec::new(), 0));
     };
@@ -117,6 +124,7 @@ fn legacy(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<(Vec<TenantCfg
         name: first(get, &["TON_TENANT_0_NAME", "TENANT_0_NAME"]).unwrap_or_else(|| LEGACY_NAME.into()),
         database_url,
         sql: sql.unwrap_or_else(|| DEFAULT_SQL.into()),
+        service_sql,
         stream: stream.unwrap_or_else(|| LEGACY_STREAM.into()),
         token_sha256: token(get, &["TON_TENANT_0_TOKEN_SHA256", "TENANT_0_TOKEN_SHA256"])?,
     };
@@ -138,8 +146,8 @@ fn check_unique(tenants: &[TenantCfg]) -> anyhow::Result<()> {
 }
 
 /// Keys of the repo-root `.env` that belong to the TRON indexer: the dev stack shares that file,
-/// and its `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_STREAM` / `TENANT_<n>_TOKEN_SHA256`
-/// describe TRON tenants. They are
+/// and its `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_SERVICE_SQL` / `TENANT_<n>_STREAM` /
+/// `TENANT_<n>_TOKEN_SHA256` describe TRON tenants. They are
 /// not loaded from it (the `TON_`-prefixed forms are); the process env is not filtered.
 pub fn tron_owned_key(key: &str) -> bool {
     if key == "TENANT_IDS" {
@@ -147,7 +155,7 @@ pub fn tron_owned_key(key: &str) -> bool {
     }
     let Some(rest) = key.strip_prefix("TENANT_") else { return false };
     let Some((id, field)) = rest.split_once('_') else { return false };
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && matches!(field, "SQL" | "STREAM" | "TOKEN_SHA256")
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && matches!(field, "SQL" | "SERVICE_SQL" | "STREAM" | "TOKEN_SHA256")
 }
 
 /// One tenant at run time. `idx` = position in `App.tenants` = its owner bit in the registry.
@@ -156,6 +164,8 @@ pub struct Tenant {
     pub idx: usize,
     pub name: String,
     pub sql: String,
+    /// `TENANT_<id>_SERVICE_SQL`, run after `sql` at every load; None = no service load.
+    pub service_sql: Option<String>,
     pub stream: String,
     /// Lazy pool to the tenant's own read-only Postgres (a DB that is down never blocks boot).
     pub pg: PgPool,
@@ -235,6 +245,38 @@ pub fn merge_row(registry: &Registry, idx: usize, row: Option<&str>, st: &mut Lo
     }
 }
 
+/// What one tenant's service SQL merged: rows read, rows skipped for their type or address, and
+/// the valid addresses (raw) per group ([`Group::ALL`](crate::registry::Group::ALL) order), handed to the `/watch` code path.
+#[derive(Debug, Default, PartialEq)]
+pub struct ServiceRows {
+    pub rows: usize,
+    pub bad_type: usize,
+    pub invalid: usize,
+    pub groups: [Vec<String>; 3],
+}
+
+/// Sort one service SQL row `(type, address)`: type `treasury` / `hotwallet` / `gaswallet`
+/// (case-insensitive, surrounding spaces ignored) and any TON address form. Another type, a NULL
+/// or an undecodable address is counted and skipped.
+pub fn sort_service_row(kind: Option<&str>, addr: Option<&str>, out: &mut ServiceRows) {
+    out.rows += 1;
+    // the index in `Group::ALL` (= `ServiceRows::groups`)
+    let gi = match kind.map(|k| k.trim().to_ascii_lowercase()).as_deref() {
+        Some("treasury") => 0,
+        Some("hotwallet") => 1,
+        Some("gaswallet") => 2,
+        _ => {
+            out.bad_type += 1;
+            return;
+        }
+    };
+    let Some(raw) = addr.and_then(tonapi::normalize).filter(|raw| pack(raw).is_some()) else {
+        out.invalid += 1;
+        return;
+    };
+    out.groups[gi].push(raw);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,8 +304,8 @@ mod tests {
         assert_eq!(
             t,
             vec![
-                TenantCfg { id: 0, name: "zenith".into(), database_url: "postgresql://a/zenith".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:zenith".into(), token_sha256: None },
-                TenantCfg { id: 1, name: "other".into(), database_url: "postgresql://b/other".into(), sql: "SELECT addr FROM wallets".into(), stream: "ton:in:other".into(), token_sha256: None },
+                TenantCfg { id: 0, name: "zenith".into(), database_url: "postgresql://a/zenith".into(), sql: DEFAULT_SQL.into(), service_sql: None, stream: "ton:deposits:zenith".into(), token_sha256: None },
+                TenantCfg { id: 1, name: "other".into(), database_url: "postgresql://b/other".into(), sql: "SELECT addr FROM wallets".into(), service_sql: None, stream: "ton:in:other".into(), token_sha256: None },
             ]
         );
         // the TON_ prefix wins, for the id list and for every per-tenant key
@@ -290,11 +332,11 @@ mod tests {
         let get = env(&[("DATABASE_URL", "pg"), ("TENANT_0_NAME", "zenith"), ("TON_TENANT_0_STREAM", "ton:deposits:zenith")]);
         let (t, def) = parse_tenants(&get).unwrap();
         assert_eq!(def, 0);
-        assert_eq!(t, vec![TenantCfg { id: 0, name: "zenith".into(), database_url: "pg".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:zenith".into(), token_sha256: None }]);
+        assert_eq!(t, vec![TenantCfg { id: 0, name: "zenith".into(), database_url: "pg".into(), sql: DEFAULT_SQL.into(), service_sql: None, stream: "ton:deposits:zenith".into(), token_sha256: None }]);
         // defaults: name appzenith, stream ton:deposits:appzenith; the generic TENANT_0_SQL/STREAM are TRON's
         let get = env(&[("TENANT_0_DATABASE_URL", "pg0"), ("DATABASE_URL", "pg"), ("TENANT_0_SQL", "tron sql"), ("TENANT_0_STREAM", "tron:deposits:x")]);
         let (t, _) = parse_tenants(&get).unwrap();
-        assert_eq!(t, vec![TenantCfg { id: 0, name: "appzenith".into(), database_url: "pg0".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:appzenith".into(), token_sha256: None }]);
+        assert_eq!(t, vec![TenantCfg { id: 0, name: "appzenith".into(), database_url: "pg0".into(), sql: DEFAULT_SQL.into(), service_sql: None, stream: "ton:deposits:appzenith".into(), token_sha256: None }]);
         let get = env(&[("TON_TENANT_0_DATABASE_URL", "pgt"), ("DATABASE_URL", "pg"), ("TON_TENANT_0_SQL", "SELECT 1"), ("TON_TENANT_0_NAME", "n")]);
         let (t, _) = parse_tenants(&get).unwrap();
         assert_eq!((t[0].database_url.as_str(), t[0].sql.as_str(), t[0].name.as_str()), ("pgt", "SELECT 1", "n"));
@@ -334,10 +376,10 @@ mod tests {
 
     #[test]
     fn the_shared_root_env_keeps_its_tron_tenant_keys() {
-        for k in ["TENANT_IDS", "TENANT_0_SQL", "TENANT_12_STREAM", "TENANT_3_TOKEN_SHA256"] {
+        for k in ["TENANT_IDS", "TENANT_0_SQL", "TENANT_12_STREAM", "TENANT_3_TOKEN_SHA256", "TENANT_4_SERVICE_SQL"] {
             assert!(tron_owned_key(k), "{k}");
         }
-        for k in ["TON_TENANT_IDS", "TENANT_0_NAME", "TENANT_0_DATABASE_URL", "TON_TENANT_0_SQL", "TENANT_X_SQL", "TENANT__SQL", "DATABASE_URL", "TON_TENANT_3_TOKEN_SHA256"] {
+        for k in ["TON_TENANT_IDS", "TENANT_0_NAME", "TENANT_0_DATABASE_URL", "TON_TENANT_0_SQL", "TENANT_X_SQL", "TENANT__SQL", "DATABASE_URL", "TON_TENANT_3_TOKEN_SHA256", "TON_TENANT_4_SERVICE_SQL"] {
             assert!(!tron_owned_key(k), "{k}");
         }
     }
@@ -445,5 +487,51 @@ mod tests {
             merge_row(&reg, 1, Some(&r), &mut again);
         }
         assert_eq!((again.fresh.len(), again.shared.len(), reg.count(1)), (1, 0, 3));
+    }
+
+    #[test]
+    fn service_sql_is_optional_and_parsed_like_the_deposit_sql() {
+        const Q: &str = "SELECT \"type\", address FROM service_wallet WHERE network='ton'";
+        let two = |extra: &[(&'static str, &'static str)]| {
+            let mut v = vec![("TENANT_IDS", "0,1"), ("TENANT_0_NAME", "a"), ("TENANT_0_DATABASE_URL", "p"), ("TENANT_1_NAME", "b"), ("TENANT_1_DATABASE_URL", "q")];
+            v.extend_from_slice(extra);
+            parse_tenants(&env(&v)).unwrap().0
+        };
+        // unset or empty: no service load (the groups come from /watch only)
+        let t = two(&[("TENANT_1_SERVICE_SQL", "")]);
+        assert_eq!((t[0].service_sql.as_deref(), t[1].service_sql.as_deref()), (None, None));
+        // per tenant; the TON_ form wins; an empty TON_ value falls back to the generic one
+        let t = two(&[("TENANT_1_SERVICE_SQL", Q)]);
+        assert_eq!((t[0].service_sql.as_deref(), t[1].service_sql.as_deref()), (None, Some(Q)));
+        let t = two(&[("TENANT_0_SERVICE_SQL", "tron"), ("TON_TENANT_0_SERVICE_SQL", Q)]);
+        assert_eq!(t[0].service_sql.as_deref(), Some(Q));
+        let t = two(&[("TENANT_0_SERVICE_SQL", Q), ("TON_TENANT_0_SERVICE_SQL", "")]);
+        assert_eq!(t[0].service_sql.as_deref(), Some(Q));
+        // single-tenant setup: prefixed-only, like TON_TENANT_0_SQL (the generic key is TRON's)
+        let (t, _) = parse_tenants(&env(&[("DATABASE_URL", "pg"), ("TENANT_0_SERVICE_SQL", "tron")])).unwrap();
+        assert_eq!(t[0].service_sql, None);
+        let (t, _) = parse_tenants(&env(&[("DATABASE_URL", "pg"), ("TON_TENANT_0_SERVICE_SQL", Q)])).unwrap();
+        assert_eq!(t[0].service_sql.as_deref(), Some(Q));
+        assert!(parse_tenants(&env(&[("TON_TENANT_0_SERVICE_SQL", Q)])).unwrap_err().to_string().contains("no database url"));
+    }
+
+    #[test]
+    fn service_rows_are_sorted_into_groups() {
+        let friendly = tonapi::to_friendly(&raw(1), true).unwrap();
+        let mut st = ServiceRows::default();
+        for (kind, addr) in [
+            (Some("treasury"), Some(friendly.as_str())),
+            (Some(" HotWallet "), Some(&*raw(2))),
+            (Some("GASWALLET"), Some(&*raw(3))),
+            (Some("gaswallet"), Some(&*raw(4))),
+            (Some("cold"), Some(&*raw(5))),
+            (None, Some(&*raw(6))),
+            (Some("treasury"), Some("not an address")),
+            (Some("hotwallet"), None),
+        ] {
+            sort_service_row(kind, addr, &mut st);
+        }
+        assert_eq!((st.rows, st.bad_type, st.invalid), (8, 2, 2));
+        assert_eq!(st.groups, [vec![raw(1)], vec![raw(2)], vec![raw(3), raw(4)]]);
     }
 }

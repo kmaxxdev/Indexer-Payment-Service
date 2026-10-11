@@ -27,7 +27,7 @@ integers (lamports / base units, at most 20 digits, ≤ `u64::MAX`; no floats, n
    commitment (retries 5 s … 2 min while it finalizes; after that the backfill finds it). The
    webhook subscribes to every transaction type (`ANY`).
 2. **RPC backfill** every `INDEXER_BACKFILL_INTERVAL_MS`: the recent addresses (added or active in the
-   last 7 days, ZSET `solana:recent`, at most `INDEXER_BACKFILL_MAX_ADDRESSES`) plus the next
+   last `INDEXER_BACKFILL_RECENT_HOURS`, default 24 h, ZSET `solana:recent`, at most `INDEXER_BACKFILL_MAX_ADDRESSES`) plus the next
    `INDEXER_BACKFILL_SWEEP_ADDRESSES` of the rest of the watched set, round-robin (position in
    `solana:bf:sweep`), so every watched address is re-walked on a bounded schedule. Each owner is
    walked together with its USDC and USDT associated token accounts (a transfer into an existing
@@ -55,7 +55,7 @@ failed XADD leaves no marker for that tenant and keeps the walk behind the trans
 owners are still served; the retry only fills the gap). A failed marker write only risks a
 duplicate stream entry; payments dedupes on (network, txid, log_index, address).
 
-Assets: `SOL` (9), `USDC` `EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA` (6),
+Assets: `SOL` (9), `USDC` `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` (6),
 `USDT` `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB` (6). Everything else is ignored.
 `confirmations` is always `32`: every signature comes from `getSignaturesForAddress` at finalized
 commitment and every transaction from `getTransaction` at finalized commitment.
@@ -63,10 +63,10 @@ commitment and every transaction from `getTransaction` at finalized commitment.
 ## Env (repo-root `.env`; the service loads `./.env` then `../../.env`)
 
 A `SOL_`-prefixed key overrides the generic one. The repo's `.env` files are shared with the TRON
-indexer, whose `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_STREAM` hold a TRON query and a TRON
-stream: the loader never imports those three from a `.env` file (only from the real process
-environment — Docker / Coolify, where each service has its own). In a `.env` use `SOL_TENANT_IDS`
-/ `SOL_TENANT_<n>_*`. Tenants: see [Shared multi-tenant deployment](#shared-multi-tenant-deployment);
+indexer, whose `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_SERVICE_SQL` / `TENANT_<n>_STREAM`
+hold TRON queries and a TRON stream: the loader never imports those from a `.env` file (only from
+the real process environment — Docker / Coolify, where each service has its own). In a `.env` use
+`SOL_TENANT_IDS` / `SOL_TENANT_<n>_*`. Tenants: see [Shared multi-tenant deployment](#shared-multi-tenant-deployment);
 without `TENANT_IDS` the single-tenant keys below apply (today's deployments).
 
 | Key | Default | Meaning |
@@ -79,6 +79,7 @@ without `TENANT_IDS` the single-tenant keys below apply (today's deployments).
 | `TENANT_IDS` | — | Multi-tenant mode: comma list of tenant ids (see below). Unset ⇒ the single-tenant keys of the next four rows |
 | `SOL_TENANT_0_NAME` / `TENANT_0_NAME` | `appzenith` | Single tenant: name (`?name=` and the `tenant` stream field) |
 | `SOL_TENANT_0_SQL` | `SELECT address FROM deposit_address WHERE network='solana' AND status='ACTIVE'` | Single tenant: cold-load query (first column = base58 pubkey) |
+| `SOL_TENANT_0_SERVICE_SQL` | — | Single tenant: service-wallet query, see [Service wallets from SQL](#service-wallets-from-sql) (unset = none) |
 | `SOL_TENANT_0_STREAM` | `solana:deposits:appzenith` | Single tenant: output stream (not derived from the name) |
 | `SOL_TENANT_0_DATABASE_URL` / `TENANT_0_DATABASE_URL` / `DATABASE_URL` | — | Single tenant: read-only Postgres. None of these four rows set ⇒ zero tenants |
 | `DRAGONFLY_URL` | `redis://127.0.0.1:21011` | The indexer's OWN Dragonfly: state + every tenant's stream |
@@ -87,6 +88,7 @@ without `TENANT_IDS` the single-tenant keys below apply (today's deployments).
 | `SOL_INDEXER_BACKFILL_INTERVAL_MS` / `INDEXER_BACKFILL_INTERVAL_MS` | `300000` | Backfill pass interval (0 = off) |
 | `SOL_INDEXER_BACKFILL_MAX_ADDRESSES` / `INDEXER_BACKFILL_MAX_ADDRESSES` | `500` | Recent addresses per pass |
 | `SOL_INDEXER_BACKFILL_SWEEP_ADDRESSES` / `INDEXER_BACKFILL_SWEEP_ADDRESSES` | `100` | Other watched addresses per pass, round-robin (0 = recent only) |
+| `SOL_INDEXER_BACKFILL_RECENT_HOURS` / `INDEXER_BACKFILL_RECENT_HOURS` | `24` | An address added or active this recently is walked every pass |
 | `SOL_INDEXER_BACKFILL_SINCE_MS` / `INDEXER_BACKFILL_SINCE_MS` | `0` | Ignore transactions older than this unix ms (0 = whole history) |
 
 **RPC cost.** A pass costs at least 3 `getSignaturesForAddress` calls per scanned owner (owner + 2
@@ -166,12 +168,43 @@ only for a shared service wallet) gets its deposits from then on: the walk curso
 | `TENANT_<id>_NAME` | required | Routing key (`?name=`), the `tenant` stream field, marker namespace. Unique (case-insensitive) |
 | `TENANT_<id>_DATABASE_URL` | required | The project's Postgres (read-only; one small pool per tenant) |
 | `TENANT_<id>_SQL` | `SELECT address FROM deposit_address WHERE network='solana' AND status='ACTIVE'` | First column = base58 pubkey |
+| `TENANT_<id>_SERVICE_SQL` | — (unset or empty = no service load) | Service wallets: column 1 type, column 2 base58 pubkey. See below |
 | `TENANT_<id>_STREAM` | `solana:deposits:<name>` | Must be unique |
 
 Boot fails on a non-numeric id, a missing name / database URL, a duplicate id / name / stream, or
 more than 64 tenants. A tenant whose DB is down at boot loads 0 addresses and catches up on the
 next reload (`INDEXER_RELOAD_INTERVAL_MS`) or `POST /reload?name=`; the others are unaffected.
 Everything else (Helius, backfill, port, `INDEXER_ADMIN_TOKEN`) is global, as in the table above.
+
+### Service wallets from SQL
+
+`TENANT_<id>_SERVICE_SQL` (`SOL_TENANT_<id>_SERVICE_SQL` wins; the single-tenant setup reads
+`SOL_TENANT_0_SERVICE_SQL` only) loads the tenant's treasury / hotwallet / gaswallet groups from
+its own Postgres, so they are watched right after a restart instead of only once payments
+re-pushes them with `POST /watch`. The hub sets it for the projects' `service_wallet(network,
+"type", address, …)` table:
+
+```sql
+SELECT "type", address FROM service_wallet WHERE network='solana'
+```
+
+- Rows are (type text, address text). The type is `treasury`, `hotwallet` or `gaswallet`
+  (case-insensitive, trimmed); a row of any other type (`deposits` included: deposit addresses
+  come from `TENANT_<id>_SQL` only), a NULL / non-text column, or an address that is not a base58
+  pubkey is skipped. One log line per load gives the rows, the new addresses per group and the
+  skipped counts (warn level when something was skipped).
+- It runs at the tenant's cold-load and at every reload (periodic and `POST /reload`), right after
+  the deposits SQL (even if that failed), on the same pool. The rows go through the same code path
+  as a `POST /watch` of them: shareable service groups, every address marked recent for the
+  backfill, new ones queued for the Helius webhooks. `GET /watch/count` and `/status` count them.
+- Merge-only, like the deposits load: a wallet removed from the table stays watched until
+  `DELETE /watch/:address` or a restart.
+- A failure (SQL error, or no answer within 30 s) is a warning: the service groups stay as they
+  are and neither the deposit load, its `/reload` result nor the tenant's `loaded` flag changes.
+- Tests: `cargo test` covers the parsing, the merge and a failing database offline; the query
+  against a real Postgres is `#[ignore]`d:
+  `docker run --rm -d -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD=t postgres:18-alpine`, then
+  `HUB_TEST_POSTGRES_URL=postgresql://postgres:t@127.0.0.1:15432/postgres cargo test -- --ignored service_sql`.
 
 Example — App Zenith (`zenith`) and another project (`acme`) on one indexer:
 
@@ -187,6 +220,7 @@ TENANT_0_STREAM=solana:deposits:zenith
 TENANT_1_NAME=acme
 TENANT_1_DATABASE_URL=postgresql://indexer_ro:***@acme-db:5432/acme
 TENANT_1_SQL=SELECT pubkey FROM wallets WHERE chain='SOL' AND active
+TENANT_1_SERVICE_SQL=SELECT "type", address FROM service_wallet WHERE network='solana'
 # TENANT_1_STREAM defaults to solana:deposits:acme
 
 HELIUS_API_KEY=<key>

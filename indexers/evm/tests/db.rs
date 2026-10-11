@@ -1,7 +1,9 @@
 //! Tests against the local dev Postgres / Dragonfly: the throwaway database
 //! `appzenith_evm_ix_test` (already migrated) and Redis db 13, touching only rows and keys they
 //! create. When either service is not reachable the test says so and passes (CI without them).
-//! `EVM_TEST_REDIS_URL` points the Redis tests at another server (a throwaway Dragonfly).
+//! `EVM_TEST_REDIS_URL` points the Redis tests at another server (a throwaway Dragonfly),
+//! `EVM_TEST_PG_URL` the Postgres tests (a throwaway Postgres: only the default-query test needs
+//! the projects' schema, the others query literal rows).
 
 mod common;
 
@@ -13,16 +15,22 @@ use evm_indexer::balstore::{BalanceStore, Delta, RedisBalanceStore, Snapshot, St
 use evm_indexer::deposit::Deposit;
 use evm_indexer::emit::{DepositSink, RedisSink};
 use evm_indexer::follower::{self, FollowerState};
+use evm_indexer::matcher::Group;
 use evm_indexer::state::{CursorStore, RedisCursor};
 use evm_indexer::{evm, store};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
-const PG: &str = "postgresql://appzenith:appzenith@127.0.0.1:21010/appzenith_evm_ix_test";
+const PG_DEFAULT: &str = "postgresql://appzenith:appzenith@127.0.0.1:21010/appzenith_evm_ix_test";
+
+fn pg_url() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| std::env::var("EVM_TEST_PG_URL").unwrap_or_else(|_| PG_DEFAULT.to_string()))
+}
 const REDIS: &str = "redis://127.0.0.1:21011/13";
 
 async fn pg() -> Option<PgPool> {
-    match PgPoolOptions::new().max_connections(2).acquire_timeout(Duration::from_secs(3)).connect(PG).await {
+    match PgPoolOptions::new().max_connections(2).acquire_timeout(Duration::from_secs(3)).connect(pg_url()).await {
         Ok(p) => Some(p),
         Err(e) => {
             eprintln!("SKIPPED: test database not reachable ({e})");
@@ -66,6 +74,11 @@ async fn stream_watched_parses_any_case_and_counts_the_rest() {
 #[tokio::test]
 async fn the_default_query_reads_active_rows_of_its_own_network() {
     let Some(pool) = pg().await else { return };
+    let migrated: Option<String> = sqlx::query_scalar("SELECT to_regclass('deposit_address')::text").fetch_one(&pool).await.unwrap();
+    if migrated.is_none() {
+        eprintln!("SKIPPED: the test database has no deposit_address table (a throwaway EVM_TEST_PG_URL)");
+        return;
+    }
     let tag = unique();
     let user = format!("evmix-{tag}");
     // negative: never a real Telegram id; nanos keep reruns apart
@@ -99,7 +112,7 @@ async fn the_default_query_reads_active_rows_of_its_own_network() {
         .unwrap();
     }
 
-    let cfg = config(&[("EVM_CHAIN", "ethereum"), ("TENANT_IDS", "0"), ("TENANT_0_NAME", "t"), ("TENANT_0_DATABASE_URL", PG)]);
+    let cfg = config(&[("EVM_CHAIN", "ethereum"), ("TENANT_IDS", "0"), ("TENANT_0_NAME", "t"), ("TENANT_0_DATABASE_URL", pg_url())]);
     let sql = format!("{} AND \"userId\" = '{user}'", cfg.tenants[0].sql);
     let mut got = Vec::new();
     let res = store::stream_watched(&pool, &sql, |b| got.extend(b)).await;
@@ -119,7 +132,7 @@ async fn a_tenant_first_load_back_fills_everything_since_boot() {
     let Some(_pool) = pg().await else { return };
     let (_node, url) = serve_chain_for_load().await;
     let sql = format!("SELECT address FROM (VALUES ('{}'), ('{}')) v(address)", addr(0x11), addr(0x22).to_uppercase().replace("0X", "0x"));
-    let h = harness(&url, &[("EVM_RECENT_BLOCKS", "10"), ("TENANT_0_DATABASE_URL", PG), ("TENANT_0_SQL", &sql)], &[], false);
+    let h = harness(&url, &[("EVM_RECENT_BLOCKS", "10"), ("TENANT_0_DATABASE_URL", pg_url()), ("TENANT_0_SQL", &sql)], &[], false);
     // the harness's TENANT_0_DATABASE_URL comes first; the later pair wins in the map
     booted(&h.app, 99);
     let mut st = FollowerState::new(99);
@@ -147,7 +160,7 @@ async fn a_reload_that_fails_midway_back_fills_what_it_added() {
     let (_node, url) = serve(c, 101).await;
     // one full batch (10 000 rows) reaches the matcher, then the query fails (division by zero)
     let sql = "SELECT CASE WHEN i <= 10000 THEN '0x' || lpad(to_hex(i), 40, '0') ELSE (1 / (i - i))::text END FROM generate_series(1, 10001) i";
-    let h = harness(&url, &[("TENANT_0_DATABASE_URL", PG), ("TENANT_0_SQL", sql)], &[], true);
+    let h = harness(&url, &[("TENANT_0_DATABASE_URL", pg_url()), ("TENANT_0_SQL", sql)], &[], true);
     booted(&h.app, 99);
     let mut st = FollowerState::new(99);
     follower::step(&h.app, &mut st).await.unwrap();
@@ -170,6 +183,119 @@ async fn serve_chain_for_load() -> (std::sync::Arc<MockNode>, String) {
     c.native(101, "b", "0x2", &s, Some(&addr(0x11)), "0x20", false);
     c.transfer(101, "c", USDT_ETH, &s, &addr(0x22), "30");
     serve(c, 102).await
+}
+
+/// A tenant's service-wallet query as the hub writes it, over literal rows: `(type, address)`.
+fn service_sql(rows: &[(Option<&str>, Option<&str>)]) -> String {
+    let lit = |v: Option<&str>| v.map_or("NULL".to_string(), |v| format!("'{v}'"));
+    let values: Vec<String> = rows.iter().map(|(t, a)| format!("({}::text, {}::text)", lit(*t), lit(*a))).collect();
+    format!(r#"SELECT "type", address FROM (VALUES {}) v("type", address)"#, values.join(", "))
+}
+
+#[tokio::test]
+async fn service_wallets_load_into_their_groups_and_the_rest_is_counted_once() {
+    let Some(_pool) = pg().await else { return };
+    let (_node, url) = serve_chain_for_load().await;
+    let (t, hw, gw) = (addr(0x81), addr(0x82).to_uppercase().replace("0X", "0x"), addr(0x83));
+    let gw_checksum = evm::to_checksum(&[0x83; 20]);
+    let sql = service_sql(&[
+        (Some("TREASURY"), Some(&t)),
+        (Some("hotwallet"), Some(&hw)),
+        (Some("GasWallet"), Some(&gw)),
+        (Some("gaswallet"), Some(&gw_checksum)), // the same account in another spelling
+        (Some("deposit"), Some(&addr(0x84))),    // TENANT_<N>_SQL owns the deposits
+        (Some("cold"), Some(&addr(0x85))),
+        (None, Some(&addr(0x86))),
+        (Some("treasury"), Some("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")),
+        (Some("hotwallet"), None),
+    ]);
+    let h = harness(&url, &[("TENANT_0_DATABASE_URL", pg_url()), ("TENANT_0_SERVICE_SQL", &sql)], &[], false);
+
+    // the boot path: straight into the matcher, before the App serves anything
+    let (guard, logs) = capture_logs();
+    let l = evm_indexer::load_service(&h.app.tenants[0], &h.app.matcher).await.expect("the query ran");
+    drop(guard);
+    assert_eq!((l.rows, l.added, l.skipped_type, l.invalid), (9, [0, 1, 1, 1], 3, 2));
+    let lines = logs.lines("", "service wallets loaded");
+    assert_eq!(lines.len(), 1, "one line: {}", logs.text());
+    assert!(lines[0].contains("WARN") && lines[0].contains("skipped_type=3") && lines[0].contains("invalid=2"), "{}", lines[0]);
+    assert!(!h.app.tenants[0].loaded.load(Ordering::Relaxed), "the service load never marks the tenant loaded");
+    for n in [0x84, 0x85, 0x86] {
+        assert_eq!(h.app.matcher.owners(&[n; 20]), 0, "0x{n:x}… is not watched");
+    }
+    assert_eq!(h.app.matcher.owners(&[0x82; 20]), 1, "any letter case, as /watch");
+
+    // /watch/count reflects them; a second run is merge-only and adds nothing
+    let api = serve_api(h.app.clone()).await;
+    let count = || async { reqwest::get(format!("{api}/watch/count?name=t")).await.unwrap().json::<serde_json::Value>().await.unwrap() };
+    let c = count().await;
+    assert_eq!((c["deposits"].as_u64(), c["treasury"].as_u64(), c["hotwallet"].as_u64(), c["gaswallet"].as_u64()), (Some(0), Some(1), Some(1), Some(1)), "{c}");
+    let l = evm_indexer::load_service(&h.app.tenants[0], &h.app.matcher).await.unwrap();
+    assert_eq!(l.added, [0; 4]);
+    assert!(l.fresh.is_empty());
+    assert_eq!(count().await, c);
+}
+
+#[tokio::test]
+async fn a_reload_merges_the_service_wallets_and_back_fills_them_as_watch_does() {
+    let Some(_pool) = pg().await else { return };
+    // 0x11… got 0x10 wei in block 100 (a deposit address); 0x22… got 0x30 USDT in 101 (a treasury)
+    let (_node, url) = serve_chain_for_load().await;
+    let deposits = format!("SELECT address FROM (VALUES ('{}')) v(address)", addr(0x11));
+    let service = service_sql(&[(Some("treasury"), Some(&addr(0x22)))]);
+    let h = harness(
+        &url,
+        &[("EVM_RECENT_BLOCKS", "10"), ("TENANT_0_DATABASE_URL", pg_url()), ("TENANT_0_SQL", &deposits), ("TENANT_0_SERVICE_SQL", &service)],
+        &[],
+        true,
+    );
+    booted(&h.app, 99);
+    let mut st = FollowerState::new(99);
+    follower::step(&h.app, &mut st).await.unwrap();
+    assert!(h.sink.deposits().is_empty(), "nothing watched yet");
+
+    let api = serve_api(h.app.clone()).await;
+    let r: serde_json::Value = reqwest::Client::new().post(format!("{api}/reload?name=t")).send().await.unwrap().json().await.unwrap();
+    assert_eq!((r["rows"].as_u64(), r["new"].as_u64(), r["watched"].as_u64()), (Some(1), Some(1), Some(2)), "{r}");
+    eventually("both back-fills", || h.sink.deposits().len() == 2).await;
+    let mut got = h.sink.deposits();
+    got.sort_by_key(|d| d.block_num);
+    assert_eq!((got[0].asset.as_str(), got[0].block_num), ("ETH", 100));
+    assert_eq!((got[1].asset.as_str(), got[1].block_num, got[1].to_addr.as_str()), ("USDT", 101, evm::to_checksum(&[0x22; 20]).as_str()));
+    let c: serde_json::Value = reqwest::get(format!("{api}/watch/count?name=t")).await.unwrap().json().await.unwrap();
+    assert_eq!((c["deposits"].as_u64(), c["treasury"].as_u64()), (Some(1), Some(1)), "{c}");
+}
+
+#[tokio::test]
+async fn a_failing_service_query_never_touches_the_deposit_load() {
+    let Some(_pool) = pg().await else { return };
+    let (_node, url) = serve_chain_for_load().await;
+    let deposits = format!("SELECT address FROM (VALUES ('{}'), ('{}')) v(address)", addr(0x11), addr(0x22));
+    let h = harness(
+        &url,
+        &[
+            ("EVM_RECENT_BLOCKS", "10"),
+            ("TENANT_0_DATABASE_URL", pg_url()),
+            ("TENANT_0_SQL", &deposits),
+            ("TENANT_0_SERVICE_SQL", r#"SELECT "type", address FROM evmix_no_such_table"#),
+        ],
+        &[],
+        false,
+    );
+    // a wallet payments pushed earlier stays
+    h.app.matcher.add_grouped([0x99; 20], 0, Group::Hotwallet);
+    booted(&h.app, 99);
+    let mut st = FollowerState::new(99);
+    follower::step(&h.app, &mut st).await.unwrap();
+
+    let (guard, logs) = capture_logs();
+    let (rows, new) = evm_indexer::reload_tenant(&h.app, 0).await;
+    drop(guard);
+    assert_eq!((rows, new), (2, 2));
+    assert!(h.app.tenants[0].loaded.load(Ordering::Relaxed), "the tenant loaded all the same");
+    eventually("the first load's back-fill", || h.sink.deposits().len() == 2).await;
+    assert_eq!(logs.lines("WARN", "service wallet query failed").len(), 1, "{}", logs.text());
+    assert_eq!(h.app.matcher.count_group(0, Group::Hotwallet), 1);
 }
 
 #[tokio::test]

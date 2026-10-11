@@ -66,6 +66,8 @@ const MAX_SIG_FAILURES: u32 = 12;
 /// Webhook re-fetch schedule: Helius notifies at `confirmed`, finalization follows ~13 s later.
 const HOOK_RETRY_SECS: [u64; 7] = [5, 10, 20, 30, 60, 60, 120];
 const HOOK_RETRY_CAP: usize = 10_000;
+/// Upper bound on a tenant's service-wallet query (a few rows; a hung DB must not hold the load).
+const SERVICE_SQL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Signatures fully decoded lately (either path): a transaction touching both an owner and its ATA
 /// is fetched once, not once per target.
 const RECENT_SIGS_CAP: usize = 20_000;
@@ -106,6 +108,8 @@ struct Tenant {
     idx: usize,
     name: String,
     sql: String,
+    /// `TENANT_<id>_SERVICE_SQL`: (type, address) rows for the service groups. None = not loaded.
+    service_sql: Option<String>,
     stream: String,
     pg: PgPool,
     /// Its SQL ran successfully at least once (boot or a reload).
@@ -177,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
             idx,
             name: tc.name.clone(),
             sql: tc.sql.clone(),
+            service_sql: tc.service_sql.clone(),
             stream: tc.stream.clone(),
             pg,
             loaded: AtomicBool::new(false),
@@ -393,9 +398,22 @@ fn merge_rows(reg: &Registry, idx: usize, rows: impl IntoIterator<Item = Option<
     (invalid, reg.load_deposits(batch.iter().map(String::as_str), idx))
 }
 
+/// Load tenant `idx` (cold-load and every reload): its deposits SQL, then its service-wallet SQL
+/// if it has one. The result is the deposit load's alone: a service-wallet failure is logged and
+/// changes neither it nor the tenant's `loaded` state.
+async fn load_tenant(app: &Arc<App>, idx: usize) -> anyhow::Result<(usize, usize, Vec<String>)> {
+    let deposits = load_deposits(app, idx).await;
+    if let Ok(t) = app.tenant(idx) {
+        if let Some(r) = load_services(&app.registry, t).await {
+            after_watch(app, &r).await;
+        }
+    }
+    deposits
+}
+
 /// Run tenant `idx`'s SQL on its own Postgres and merge the rows into the registry. Returns
 /// (rows, invalid, addresses new for this tenant). Merge-only: an error leaves the set as it is.
-async fn load_tenant(app: &Arc<App>, idx: usize) -> anyhow::Result<(usize, usize, Vec<String>)> {
+async fn load_deposits(app: &Arc<App>, idx: usize) -> anyhow::Result<(usize, usize, Vec<String>)> {
     let t = app.tenant(idx)?;
     let rows = sqlx::query(&t.sql).fetch_all(&t.pg).await.context("tenant SQL")?;
     let total = rows.len();
@@ -414,6 +432,74 @@ async fn load_tenant(app: &Arc<App>, idx: usize) -> anyhow::Result<(usize, usize
         app.sync_kick.notify_one();
     }
     Ok((total, invalid, fresh))
+}
+
+/// A tenant's service-wallet rows sorted into the `/watch` service groups.
+#[derive(Debug, Default, PartialEq)]
+struct ServiceRows {
+    /// Treasury, hotwallet, gaswallet (in `Group::ALL` order) with their valid addresses.
+    work: Vec<(Group, Vec<String>)>,
+    /// Rows whose type is none of the three (or not text): skipped.
+    other_type: usize,
+    /// Rows of a known type whose address is not a base58 pubkey (or not text): skipped.
+    invalid: usize,
+}
+
+/// `treasury` / `hotwallet` / `gaswallet`, case-insensitive; anything else is not a service group.
+fn service_group(ty: &str) -> Option<Group> {
+    Group::ALL[1..].iter().copied().find(|g| g.as_str().eq_ignore_ascii_case(ty.trim()))
+}
+
+/// Sort (type, address) rows (`None` = NULL or not text) into the service groups.
+fn service_rows(rows: impl IntoIterator<Item = (Option<String>, Option<String>)>) -> ServiceRows {
+    let mut out = ServiceRows { work: Group::ALL[1..].iter().map(|g| (*g, Vec::new())).collect(), ..Default::default() };
+    for (ty, addr) in rows {
+        let Some(g) = ty.as_deref().and_then(service_group) else {
+            out.other_type += 1;
+            continue;
+        };
+        match addr.map(|a| a.trim().to_string()).filter(|a| rpc::is_valid_pubkey(a)) {
+            Some(a) => {
+                if let Some((_, v)) = out.work.iter_mut().find(|(wg, _)| *wg == g) {
+                    v.push(a);
+                }
+            }
+            None => out.invalid += 1,
+        }
+    }
+    out
+}
+
+/// Run tenant `t`'s service-wallet SQL (column 1 type, column 2 address) and merge the rows into
+/// its service groups exactly as a `/watch` push of them would (`apply_watch`; the caller runs
+/// `after_watch` on the result: recent marks, webhook sync). Merge-only: a wallet that left the
+/// table stays watched until `DELETE /watch/:address` or a restart. Returns None without a
+/// service SQL or when it failed (logged; the service groups are left as they are).
+async fn load_services(reg: &Registry, t: &Tenant) -> Option<Applied> {
+    let sql = t.service_sql.as_deref()?;
+    let rows = match tokio::time::timeout(SERVICE_SQL_TIMEOUT, sqlx::query(sql).fetch_all(&t.pg)).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => {
+            tracing::warn!(tenant = %t.name, "service-wallet SQL failed ({e:#}) — service groups unchanged");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(tenant = %t.name, timeout_s = SERVICE_SQL_TIMEOUT.as_secs(), "service-wallet SQL timed out — service groups unchanged");
+            return None;
+        }
+    };
+    let total = rows.len();
+    let s = service_rows(rows.iter().map(|r| (r.try_get::<String, _>(0).ok(), r.try_get::<String, _>(1).ok())));
+    drop(rows);
+    let r = apply_watch(reg, t.idx, &s.work);
+    let (new_treasury, new_hotwallet, new_gaswallet) = (r.added[1], r.added[2], r.added[3]);
+    let (other_type, invalid) = (s.other_type, s.invalid + r.invalid as usize);
+    if other_type + invalid > 0 {
+        tracing::warn!(tenant = %t.name, rows = total, new_treasury, new_hotwallet, new_gaswallet, other_type, invalid, "service wallets loaded; rows skipped (type not treasury|hotwallet|gaswallet, or not a base58 address)");
+    } else {
+        tracing::info!(tenant = %t.name, rows = total, new_treasury, new_hotwallet, new_gaswallet, "service wallets loaded");
+    }
+    Some(r)
 }
 
 /// A reload of one tenant: the load, then its new addresses are marked recent (walked next pass).
@@ -1141,6 +1227,7 @@ mod tests {
             idx,
             name: name.into(),
             sql: config::DEFAULT_SQL.into(),
+            service_sql: None,
             stream: format!("solana:deposits:{name}"),
             pg: sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://u:p@127.0.0.1:1/db").unwrap(),
             loaded: AtomicBool::new(false),
@@ -1211,6 +1298,103 @@ mod tests {
         let (_, fresh) = merge_rows(&reg, 1, rows(&[&a[0]]));
         assert_eq!(fresh, vec![a[0].clone()]);
         assert_eq!((reg.owners(&a[0]), reg.collisions(), reg.len()), (0b11, 1, 4));
+    }
+
+    #[test]
+    fn service_rows_sort_into_the_service_groups() {
+        let a = addrs(4);
+        let row = |t: Option<&str>, ad: Option<&str>| (t.map(str::to_string), ad.map(str::to_string));
+        let s = service_rows([
+            row(Some("treasury"), Some(&a[0])),
+            row(Some(" HotWallet "), Some(&format!(" {}\n", a[1]))),
+            row(Some("GASWALLET"), Some(&a[2])),
+            row(Some("gaswallet"), Some(&a[3])),
+            // other types (deposits included: those come from the deposits SQL only), NULL type
+            row(Some("deposits"), Some(&a[0])),
+            row(Some("cold"), Some(&a[0])),
+            row(None, Some(&a[0])),
+            // a known type with a bad or NULL address
+            row(Some("treasury"), Some("not-a-pubkey")),
+            row(Some("hotwallet"), None),
+        ]);
+        assert_eq!(
+            s,
+            ServiceRows {
+                work: vec![(Group::Treasury, vec![a[0].clone()]), (Group::Hotwallet, vec![a[1].clone()]), (Group::Gaswallet, vec![a[2].clone(), a[3].clone()])],
+                other_type: 3,
+                invalid: 2,
+            }
+        );
+        assert_eq!(service_rows([]).work.iter().map(|(_, v)| v.len()).sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn service_rows_merge_like_a_watch_push() {
+        let reg = Registry::default();
+        let a = addrs(5);
+        let row = |t: &str, ad: &str| (Some(t.to_string()), Some(ad.to_string()));
+        // tenant 1 owns a deposit address; tenant 0's service SQL names its own wallets
+        reg.load_deposits([a[4].as_str()], 1);
+        let rows = vec![row("treasury", &a[0]), row("hotwallet", &a[1]), row("gaswallet", &a[2])];
+        let r = apply_watch(&reg, 0, &service_rows(rows.clone()).work);
+        assert_eq!((r.added, r.fresh, r.accepted.len()), ([0, 1, 1, 1], true, 3));
+        // /watch/count and /status read the same registry counts
+        assert_eq!(counts_json(&reg, 0), json!({"deposits": 0, "treasury": 1, "hotwallet": 1, "gaswallet": 1}));
+        // a reload of the same rows adds nothing but still marks them recent (as a /watch re-push)
+        let r = apply_watch(&reg, 0, &service_rows(rows).work);
+        assert_eq!((r.added, r.fresh, r.accepted.len()), ([0; 4], false, 3));
+        // merge-only: a smaller result removes nothing
+        apply_watch(&reg, 0, &service_rows([row("treasury", &a[0])]).work);
+        assert_eq!(counts_json(&reg, 0), json!({"deposits": 0, "treasury": 1, "hotwallet": 1, "gaswallet": 1}));
+        // a gas wallet shared with tenant 1 (as /watch allows); tenant 1's deposits are untouched
+        apply_watch(&reg, 1, &service_rows([row("GasWallet", &a[2])]).work);
+        assert_eq!((reg.owners(&a[2]), reg.owners(&a[4]), reg.collisions()), (0b11, 0b10, 0));
+        assert_eq!(counts_json(&reg, 1), json!({"deposits": 1, "treasury": 0, "hotwallet": 0, "gaswallet": 1}));
+        assert_eq!(reg.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_failing_service_sql_changes_nothing() {
+        let reg = Registry::default();
+        let a = addrs(1);
+        reg.load_deposits([a[0].as_str()], 0);
+        // no service SQL: nothing runs
+        let mut t = tenant(0, 0, "zenith");
+        assert!(load_services(&reg, &t).await.is_none());
+        // an unreachable database: logged, the registry and the tenant's loaded state are as before
+        t.service_sql = Some("SELECT \"type\", address FROM service_wallet WHERE network='solana'".into());
+        t.pg = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(300)).connect_lazy("postgresql://u:p@127.0.0.1:1/db").unwrap();
+        t.loaded.store(true, Ordering::Relaxed);
+        assert!(load_services(&reg, &t).await.is_none());
+        assert!(t.loaded.load(Ordering::Relaxed));
+        assert_eq!(counts_json(&reg, 0), json!({"deposits": 1, "treasury": 0, "hotwallet": 0, "gaswallet": 0}));
+        assert_eq!(reg.len(), 1);
+    }
+
+    /// The service-wallet SQL against a real Postgres (the projects' `service_wallet` shape).
+    /// `docker run --rm -d -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD=t postgres:18-alpine`, then
+    /// `HUB_TEST_POSTGRES_URL=postgresql://postgres:t@127.0.0.1:15432/postgres cargo test -- --ignored service_sql`
+    #[tokio::test]
+    #[ignore]
+    async fn service_sql_against_postgres() {
+        let url = std::env::var("HUB_TEST_POSTGRES_URL").expect("HUB_TEST_POSTGRES_URL");
+        let pg = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        let a = addrs(3);
+        sqlx::query("CREATE TEMP TABLE service_wallet (network text, \"type\" text, address text, label text)").execute(&pg).await.unwrap();
+        for (net, ty, ad) in [("solana", "TREASURY", a[0].as_str()), ("solana", "gaswallet", a[1].as_str()), ("tron", "hotwallet", a[2].as_str()), ("solana", "cold", a[2].as_str()), ("solana", "hotwallet", "bad")] {
+            sqlx::query("INSERT INTO service_wallet VALUES ($1, $2, $3, 'x')").bind(net).bind(ty).bind(ad).execute(&pg).await.unwrap();
+        }
+        let mut t = tenant(0, 0, "zenith");
+        t.pg = pg;
+        t.service_sql = Some("SELECT \"type\", address FROM service_wallet WHERE network='solana'".into());
+        let reg = Registry::default();
+        let r = load_services(&reg, &t).await.unwrap();
+        assert_eq!((r.added, r.invalid), ([0, 1, 0, 1], 0));
+        assert_eq!(counts_json(&reg, 0), json!({"deposits": 0, "treasury": 1, "hotwallet": 0, "gaswallet": 1}));
+        // a broken query is a warning, not an error
+        t.service_sql = Some("SELECT nope FROM missing_table".into());
+        assert!(load_services(&reg, &t).await.is_none());
+        assert_eq!(reg.len(), 2);
     }
 
     #[tokio::test]

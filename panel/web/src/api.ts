@@ -1,7 +1,7 @@
 // Typed client for the panel HTTP API (docs/PLAN.md, "Panel HTTP API").
 // Every response goes through a normaliser so the UI survives missing or null fields.
 
-import { CHAIN_META, CHAINS, type ChainId, defaultSql, defaultStream, defaultWalletsSql, isChain } from './chains';
+import { CHAIN_META, CHAINS, type ChainId, defaultServiceSql, defaultSql, defaultStream, defaultWalletsSql, isChain } from './chains';
 
 export type { ChainId };
 
@@ -438,6 +438,8 @@ export type ProjectChain = {
   databaseUrl: string | null;
   sql: string;
   walletsSql: string;
+  /** the indexer's service wallets query (type, address); '' = off */
+  serviceSql: string;
   stream: string;
   pending: boolean;
 };
@@ -448,6 +450,8 @@ export type ProjectChainInput = {
   databaseUrl?: string | null;
   sql?: string;
   walletsSql?: string;
+  /** null = reset to the default, '' = off */
+  serviceSql?: string | null;
   stream?: string;
 };
 export type ProjectSummary = {
@@ -461,7 +465,16 @@ export type ProjectSummary = {
 };
 export type ProjectDetail = ProjectSummary & { chainsDetail: ProjectChain[]; dragonflyUser: string; pending: string[] };
 export type ProjectCreated = { project: ProjectDetail; credentials: { token: string; dragonflyPassword: string } };
-export type ChainTest = { ok: boolean; watched: number | null; wallets: number | null; error: string | null; ms: number | null };
+export type ChainTest = {
+  ok: boolean;
+  watched: number | null;
+  wallets: number | null;
+  error: string | null;
+  ms: number | null;
+  /** the service wallets query: rows (null = off, failed or an older server), its error or warning */
+  service: number | null;
+  serviceError: string | null;
+};
 export type ConnectInfo = { private: string; public: string | null; notes: string[] };
 export type Wallet = { address: string; createdAt: string | null; label: string | null; status: string | null };
 export type WalletPage = { chain: ChainId | null; total: number | null; items: Wallet[]; error: string | null };
@@ -529,6 +542,7 @@ function normProjectChain(v: unknown, slug: string): ProjectChain | null {
     databaseUrl: str(pick(o, 'databaseUrl', 'database_url')) || null,
     sql: str(o.sql) ?? defaultSql(c),
     walletsSql: str(pick(o, 'walletsSql', 'wallets_sql')) ?? defaultWalletsSql(c),
+    serviceSql: str(pick(o, 'serviceSql', 'service_sql')) ?? defaultServiceSql(c),
     stream: str(o.stream) || defaultStream(c, slug),
     pending: bool(o.pending),
   };
@@ -552,6 +566,7 @@ function normProjectDetail(v: unknown): ProjectDetail {
         databaseUrl: null,
         sql: defaultSql(c),
         walletsSql: defaultWalletsSql(c),
+        serviceSql: defaultServiceSql(c),
         stream: defaultStream(c, base.slug),
         pending: false,
       },
@@ -563,7 +578,15 @@ function normProjectDetail(v: unknown): ProjectDetail {
 
 function normChainTest(v: unknown): ChainTest {
   const o = isObj(v) ? v : {};
-  return { ok: bool(o.ok), watched: num(o.watched), wallets: num(o.wallets), error: str(o.error), ms: num(o.ms) };
+  return {
+    ok: bool(o.ok),
+    watched: num(o.watched),
+    wallets: num(o.wallets),
+    error: str(o.error),
+    ms: num(o.ms),
+    service: num(o.service),
+    serviceError: str(pick(o, 'serviceError', 'service_error')),
+  };
 }
 
 function normWallet(v: unknown): Wallet {

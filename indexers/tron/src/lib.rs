@@ -30,6 +30,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
 pub mod auth;
+pub mod backfills;
 pub mod config;
 pub mod deposit;
 pub mod emit;
@@ -37,6 +38,7 @@ pub mod follower;
 pub mod matcher;
 pub mod model;
 pub mod provider;
+pub mod service;
 pub mod state;
 pub mod store;
 pub mod supervise;
@@ -54,6 +56,8 @@ pub struct Tenant {
     pub idx: usize,
     pub name: String,
     pub sql: String,
+    /// `TENANT_<id>_SERVICE_SQL` (see `service.rs`); None = service wallets only via `/watch`.
+    pub service_sql: Option<String>,
     pub stream: String,
     pub pg: PgPool,
     /// Whether this tenant's watched set has been cold-loaded from its DB at least once
@@ -62,38 +66,6 @@ pub struct Tenant {
     /// DB recovers we must backfill the WHOLE gap since boot (from `App.boot_cursor`), not
     /// just the recent window, or those deposits are lost.
     pub loaded: AtomicBool,
-    /// Addresses an unfinished backfill re-armed → the first block it could not read or deliver
-    /// for them. They come back as new on a reload or a `/watch` push, and that backfill reaches
-    /// back to this block instead of only the recent window (which may no longer cover it).
-    pub rearmed: std::sync::Mutex<std::collections::HashMap<tron::Addr20, u64>>,
-}
-
-impl Tenant {
-    /// Remember that `addrs` need a backfill from `floor` when they come back.
-    pub fn remember_rearmed<'a>(&self, addrs: impl IntoIterator<Item = &'a tron::Addr20>, floor: u64) {
-        let mut m = self.rearmed.lock().unwrap_or_else(|p| p.into_inner());
-        for a in addrs {
-            m.entry(*a).and_modify(|f| *f = (*f).min(floor)).or_insert(floor);
-        }
-    }
-
-    /// The earliest pending floor among `addrs` (they are being backfilled now), if any.
-    pub fn take_rearmed_floor(&self, addrs: &[tron::Addr20]) -> Option<u64> {
-        let mut m = self.rearmed.lock().unwrap_or_else(|p| p.into_inner());
-        if m.is_empty() {
-            return None;
-        }
-        addrs.iter().filter_map(|a| m.remove(a)).min()
-    }
-}
-
-/// Where the backfill of addresses that just (re)appeared starts: from the earliest block a
-/// previous backfill failed for any of them, else the recent window.
-fn backfill_from_for(tenant: &Tenant, addrs: &[tron::Addr20]) -> follower::BackfillFrom {
-    match tenant.take_rearmed_floor(addrs) {
-        Some(f) => follower::BackfillFrom::Since(f),
-        None => follower::BackfillFrom::Window,
-    }
 }
 
 /// Follower phases (`App.follower_phase`). `/health` is ok only while FOLLOWING.
@@ -145,7 +117,19 @@ pub struct App {
     pub last_advance_at_ms: AtomicU64,
     /// How many times the supervisor restarted the follower.
     pub follower_restarts: Arc<AtomicU64>,
+    /// The follower's lag behind the finalized tip at the start and at the end of its last full
+    /// health window (`health_stale`). Growing by more than `LAG_GROWTH_SLACK` = falling behind.
+    pub lag_from: AtomicU64,
+    pub lag_to: AtomicU64,
+    /// Backfill work, run by one worker on its own share of the request budget.
+    pub backfills: Arc<backfills::BackfillQueue>,
+    /// How many times the supervisor restarted the backfill worker.
+    pub backfill_restarts: Arc<AtomicU64>,
 }
+
+/// How much the follower's lag may grow over one health window before `/health` calls it falling
+/// behind (20 blocks ≈ 1 min of chain time: more than a retried fetch or two).
+pub const LAG_GROWTH_SLACK: u64 = 20;
 
 /// A snapshot of the follower's liveness, judged by `health_verdict`.
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +140,8 @@ pub struct Liveness {
     pub head_moved_at_ms: u64,
     pub last_block: u64,
     pub last_advance_at_ms: u64,
+    pub lag_from: u64,
+    pub lag_to: u64,
 }
 
 impl App {
@@ -167,6 +153,8 @@ impl App {
             head_moved_at_ms: self.head_moved_at_ms.load(Ordering::Relaxed),
             last_block: self.last_block.load(Ordering::Relaxed),
             last_advance_at_ms: self.last_advance_at_ms.load(Ordering::Relaxed),
+            lag_from: self.lag_from.load(Ordering::Relaxed),
+            lag_to: self.lag_to.load(Ordering::Relaxed),
         }
     }
 }
@@ -176,12 +164,24 @@ impl App {
 /// catch-up, which does not re-poll the head until it reaches it). When the cursor has not moved
 /// for `stale_ms`: no successful head poll for that long, a head that stopped moving (node out of
 /// sync), or a cursor stuck behind the finalized tip (a block that keeps failing to emit or save).
+/// A cursor that advances but falls further behind the chain (its lag grew by more than
+/// `LAG_GROWTH_SLACK` over the last window and it is still behind) is unhealthy too.
 pub fn health_verdict(l: &Liveness, now_ms: u64, confirmations: u64, stale_ms: u64) -> Result<(), String> {
     if l.phase != PHASE_FOLLOWING {
         return Err(format!("follower {}", phase_name(l.phase)));
     }
     if l.head == 0 || l.head_polled_at_ms == 0 {
         return Err("head not polled yet".into());
+    }
+    let behind = l.head.saturating_sub(confirmations).saturating_sub(l.last_block);
+    if l.lag_to > l.lag_from + LAG_GROWTH_SLACK && behind > LAG_GROWTH_SLACK {
+        return Err(format!(
+            "falling behind the chain: lag grew from {} to {} blocks over {}s ({} behind now)",
+            l.lag_from,
+            l.lag_to,
+            stale_ms / 1000,
+            behind
+        ));
     }
     let idle = now_ms.saturating_sub(l.last_advance_at_ms);
     if idle <= stale_ms {
@@ -269,15 +269,19 @@ pub async fn run() -> anyhow::Result<()> {
                 false
             }
         };
+        // Then its service wallets, independently of the deposit load (a failure is only logged).
+        // Nothing to backfill: the follower has not started, and it resumes from the saved cursor
+        // with these already watched (as for the deposit cold-load).
+        service::load_logged(&tc.name, &pg, tc.service_sql.as_deref(), &matcher, idx, true).await;
         tenants.push(Arc::new(Tenant {
             id: tc.id,
             idx,
             name: tc.name.clone(),
             sql: tc.sql.clone(),
+            service_sql: tc.service_sql.clone(),
             stream: tc.stream.clone(),
             pg,
             loaded: AtomicBool::new(loaded),
-            rearmed: std::sync::Mutex::new(std::collections::HashMap::new()),
         }));
     }
     tracing::info!(watched = matcher.len(), tenants = tenants.len(), "cold-load complete");
@@ -314,6 +318,10 @@ pub async fn run() -> anyhow::Result<()> {
         head_moved_at_ms: AtomicU64::new(0),
         last_advance_at_ms: AtomicU64::new(0),
         follower_restarts: Arc::new(AtomicU64::new(0)),
+        lag_from: AtomicU64::new(0),
+        lag_to: AtomicU64::new(0),
+        backfills: Arc::new(backfills::BackfillQueue::default()),
+        backfill_restarts: Arc::new(AtomicU64::new(0)),
     });
 
     if app.cfg.admin_token.is_none() {
@@ -335,6 +343,22 @@ pub async fn run() -> anyhow::Result<()> {
                 restarts,
                 move || exit_app.follower_phase.store(PHASE_STOPPED, Ordering::Relaxed),
                 move || follower::run(sup_app.clone()),
+            )
+            .await
+        });
+    }
+
+    // The one backfill worker, supervised like the follower (a panic must not stop backfills).
+    {
+        let bf_app = app.clone();
+        let restarts = app.backfill_restarts.clone();
+        tokio::spawn(async move {
+            supervise::supervise(
+                "backfill worker",
+                supervise::Backoff::new(Duration::from_secs(1), Duration::from_secs(60)),
+                restarts,
+                || {},
+                move || backfills::worker(bf_app.clone()),
             )
             .await
         });
@@ -405,10 +429,23 @@ async fn cold_load(pg: &PgPool, query: &str, matcher: &Matcher, idx: usize) -> a
     Ok(seen)
 }
 
-/// Re-run one tenant's query, add addresses that bypassed `/watch` to the live set (under
-/// its owner bit), and spawn a backfill of their recent history for that tenant. Returns
+/// Reload one tenant: its deposit query (`reload_deposits`), then its service wallets
+/// (`TENANT_<id>_SERVICE_SQL`), whatever the deposit query did. Returns the deposit query's
 /// `(rows_seen, new_count)`.
 async fn reload_tenant(app: &Arc<App>, idx: usize) -> (usize, usize) {
+    let out = reload_deposits(app, idx).await;
+    let tenant = &app.tenants[idx];
+    // A failure here is only logged: it never touches the deposit load, `loaded` or the gap
+    // recovery. Freshly watched service wallets get the backfill a `/watch` push of them gets.
+    let fresh = service::load_logged(&tenant.name, &tenant.pg, tenant.service_sql.as_deref(), &app.matcher, idx, false).await;
+    spawn_backfill(app, idx, fresh);
+    out
+}
+
+/// Re-run one tenant's query, add addresses that bypassed `/watch` to the live set (under
+/// its owner bit), and queue a backfill of their recent history for that tenant. Returns
+/// `(rows_seen, new_count)`.
+async fn reload_deposits(app: &Arc<App>, idx: usize) -> (usize, usize) {
     let tenant = app.tenants[idx].clone();
     let was_loaded = tenant.loaded.load(Ordering::Relaxed);
     let mut new: Vec<tron::Addr20> = Vec::new();
@@ -430,7 +467,8 @@ async fn reload_tenant(app: &Arc<App>, idx: usize) -> (usize, usize) {
             return (0, 0);
         }
     };
-    // The query ran — this tenant is loaded (optimistically; a failed gap-backfill resets it).
+    // The query ran — this tenant is loaded (a gap recovery that does not finish is retried by
+    // the backfill queue, from the same gap start).
     tenant.loaded.store(true, Ordering::Relaxed);
     let n_new = new.len();
     if n_new > 0 {
@@ -438,20 +476,16 @@ async fn reload_tenant(app: &Arc<App>, idx: usize) -> (usize, usize) {
         // has advanced the global cursor past its blocks, so backfill the WHOLE gap since boot
         // (bounded by the lite window), not just the recent window. Otherwise these addresses
         // merely bypassed /watch → the recent window suffices.
-        // Addresses an unfinished backfill re-armed come back here as new: reach back to the
-        // first block it could not read or deliver.
         let from = if !was_loaded {
-            let boot = app.boot_cursor.load(Ordering::Relaxed);
-            follower::BackfillFrom::Gap(tenant.take_rearmed_floor(&new).map_or(boot, |f| f.min(boot)))
+            follower::BackfillFrom::Gap(app.boot_cursor.load(Ordering::Relaxed))
         } else {
-            backfill_from_for(&tenant, &new)
+            follower::BackfillFrom::Window
         };
         tracing::info!(
             tenant = %tenant.name, new = n_new, gap_recovery = !was_loaded, mode = ?from,
             "reload: backfilling new address history"
         );
-        let bf = app.clone();
-        tokio::spawn(async move { follower::backfill(bf, idx, new, from).await });
+        app.backfills.push(backfills::Job { tenant_idx: idx, addrs: new, from, attempt: 0 });
     }
     (total, n_new)
 }
@@ -510,6 +544,14 @@ async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         "tenants": app.tenants.iter().map(|t| json!({
             "id": t.id, "name": t.name, "stream": t.stream,
         })).collect::<Vec<_>>(),
+        // addresses whose backfill is queued / running / waiting to be retried after an incomplete one
+        "backfill": {
+            "queued": app.backfills.queued(),
+            "running": app.backfills.running.load(Ordering::Relaxed),
+            "retry_waiting": app.backfills.retry_waiting.load(Ordering::Relaxed),
+            "incomplete_total": app.backfills.incomplete.load(Ordering::Relaxed),
+            "worker_restarts": app.backfill_restarts.load(Ordering::Relaxed),
+        },
     }))
     .into_response()
 }
@@ -576,9 +618,9 @@ fn resolve_tenant(app: &App, name: Option<&str>) -> Result<usize, Response> {
     })
 }
 
-/// Apply a grouped push to the matcher. Returns (added[4], rejected[4], invalid, freshly-watched addrs)
-/// in Group::ALL order.
-fn apply_watch(app: &Arc<App>, idx: usize, work: &[(Group, Vec<String>); 4]) -> ([u64; 4], [u64; 4], u64, Vec<tron::Addr20>) {
+/// Apply a grouped push to the matcher (`/watch`, and the service wallets of `service.rs`). Returns
+/// (added[4], rejected[4], invalid, freshly-watched addrs) in Group::ALL order.
+fn apply_watch(matcher: &Matcher, idx: usize, work: &[(Group, Vec<String>); 4]) -> ([u64; 4], [u64; 4], u64, Vec<tron::Addr20>) {
     let mut added = [0u64; 4];
     let mut rejected = [0u64; 4];
     let mut invalid = 0u64;
@@ -587,7 +629,7 @@ fn apply_watch(app: &Arc<App>, idx: usize, work: &[(Group, Vec<String>); 4]) -> 
         for a in addrs {
             match tron::base58_to_h20(a) {
                 None => invalid += 1,
-                Some(h20) => match app.matcher.add_grouped(h20, idx, *group) {
+                Some(h20) => match matcher.add_grouped(h20, idx, *group) {
                     GroupAdd::Added => {
                         added[gi] += 1;
                         fresh.push(h20);
@@ -606,15 +648,9 @@ fn apply_watch(app: &Arc<App>, idx: usize, work: &[(Group, Vec<String>); 4]) -> 
 }
 
 /// Backfill freshly-watched addresses' recent history so a delayed push never misses a recent deposit.
-/// A re-armed address can come back through a push too (the payments reconciler re-pushes the
-/// groups that drifted), so its pending floor is honoured here as on a reload.
+/// Queued, not run here: the one backfill worker merges a burst of pushes into one scan.
 fn spawn_backfill(app: &Arc<App>, idx: usize, fresh: Vec<tron::Addr20>) {
-    if fresh.is_empty() {
-        return;
-    }
-    let from = backfill_from_for(&app.tenants[idx], &fresh);
-    let bf = app.clone();
-    tokio::spawn(async move { follower::backfill(bf, idx, fresh, from).await });
+    app.backfills.push(backfills::Job { tenant_idx: idx, addrs: fresh, from: follower::BackfillFrom::Window, attempt: 0 });
 }
 
 fn group_counts_json(arr: &[u64; 4]) -> Value {
@@ -660,7 +696,7 @@ async fn watch(
         return reply(StatusCode::BAD_REQUEST, json!({"error": format!("too many addresses (max {MAX_BULK} per request)")}));
     }
 
-    let (added, rejected, invalid, fresh) = apply_watch(&app, idx, &work);
+    let (added, rejected, invalid, fresh) = apply_watch(&app.matcher, idx, &work);
     spawn_backfill(&app, idx, fresh);
 
     reply(
@@ -696,7 +732,7 @@ async fn watch_bulk(
         (Group::Hotwallet, Vec::new()),
         (Group::Gaswallet, Vec::new()),
     ];
-    let (added, _rejected, invalid, fresh) = apply_watch(&app, idx, &work);
+    let (added, _rejected, invalid, fresh) = apply_watch(&app.matcher, idx, &work);
     spawn_backfill(&app, idx, fresh);
     reply(
         StatusCode::OK,
@@ -837,6 +873,8 @@ mod tests {
             head_moved_at_ms: now - 1_000,
             last_block: 975,
             last_advance_at_ms: now - 2_000,
+            lag_from: 0,
+            lag_to: 0,
         }
     }
 
@@ -893,34 +931,22 @@ mod tests {
         assert!(health_verdict(&l, now, 20, STALE).unwrap_err().contains("cursor stuck at block 500"));
     }
 
-    fn tenant() -> Tenant {
-        Tenant {
-            id: 0,
-            idx: 0,
-            name: "t".into(),
-            sql: String::new(),
-            stream: "s".into(),
-            pg: PgPoolOptions::new().connect_lazy("postgresql://u:p@127.0.0.1:1/db").unwrap(),
-            loaded: AtomicBool::new(true),
-            rearmed: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_rearmed_address_is_backfilled_from_its_first_failed_block() {
-        let t = tenant();
-        let (a, b, c) = ([1u8; 20], [2u8; 20], [3u8; 20]);
-        t.remember_rearmed([&a, &b], 900);
-        t.remember_rearmed([&a], 500); // a failed earlier in a second backfill
-        t.remember_rearmed([&a], 700); // … a later failure never raises it
-        // c is unrelated: a plain window
-        assert_eq!(backfill_from_for(&t, &[c]), follower::BackfillFrom::Window);
-        // b comes back on its own (e.g. a /watch push): its own floor, and it is consumed
-        assert_eq!(backfill_from_for(&t, &[b, c]), follower::BackfillFrom::Since(900));
-        assert_eq!(backfill_from_for(&t, &[b]), follower::BackfillFrom::Window);
-        // a comes back with others: the earliest floor among them
-        assert_eq!(backfill_from_for(&t, &[c, a]), follower::BackfillFrom::Since(500));
-        assert!(t.rearmed.lock().unwrap().is_empty());
+    #[test]
+    fn health_fails_when_the_follower_falls_behind_while_advancing() {
+        // the cursor moves (idle is tiny) but the lag grew from 5 to 90 blocks in the last window
+        let now = 10_000_000;
+        let l = Liveness { last_block: 890, lag_from: 5, lag_to: 90, ..following(now) };
+        let e = health_verdict(&l, now, 20, STALE).unwrap_err();
+        assert!(e.contains("falling behind") && e.contains("from 5 to 90"), "{e}");
+        // within the slack: fine
+        let l = Liveness { last_block: 960, lag_from: 5, lag_to: 20, ..following(now) };
+        assert_eq!(health_verdict(&l, now, 20, STALE), Ok(()));
+        // it grew, but has caught up since: fine
+        let l = Liveness { last_block: 975, lag_from: 5, lag_to: 90, ..following(now) };
+        assert_eq!(health_verdict(&l, now, 20, STALE), Ok(()));
+        // a catch-up shrinks the lag: fine
+        let l = Liveness { last_block: 500, lag_from: 9_000, lag_to: 480, ..following(now) };
+        assert_eq!(health_verdict(&l, now, 20, STALE), Ok(()));
     }
 
     /// What a request gets: the tenant index (`None` = resolved as before by `?name=`), or 401/403.

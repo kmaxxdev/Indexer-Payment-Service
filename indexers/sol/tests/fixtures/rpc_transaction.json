@@ -22,7 +22,7 @@
                 "extensionTypes": [
                   "immutableOwner"
                 ],
-                "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA"
+                "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
               }
             },
             "stackHeight": 2
@@ -60,7 +60,7 @@
               "type": "initializeAccount3",
               "info": {
                 "account": "WatchedUsdcAta11111111111111111111111111111",
-                "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+                "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
                 "owner": "WatchedAddr1111111111111111111111111111111"
               }
             },
@@ -131,7 +131,7 @@
     "postTokenBalances": [
       {
         "accountIndex": 3,
-        "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+        "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
         "owner": "WatchedAddr1111111111111111111111111111111",
         "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
         "uiTokenAmount": {
@@ -143,7 +143,7 @@
       },
       {
         "accountIndex": 4,
-        "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+        "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
         "owner": "SenderAddr111111111111111111111111111111111",
         "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
         "uiTokenAmount": {
@@ -205,7 +205,7 @@
     "preTokenBalances": [
       {
         "accountIndex": 4,
-        "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+        "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
         "owner": "SenderAddr111111111111111111111111111111111",
         "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
         "uiTokenAmount": {
@@ -324,7 +324,7 @@
           "source": "transaction"
         },
         {
-          "pubkey": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+          "pubkey": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
           "signer": false,
           "writable": false,
           "source": "transaction"
@@ -369,7 +369,7 @@
             "type": "create",
             "info": {
               "account": "WatchedUsdcAta11111111111111111111111111111",
-              "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+              "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
               "source": "SenderAddr111111111111111111111111111111111",
               "systemProgram": "11111111111111111111111111111111",
               "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -386,7 +386,7 @@
             "info": {
               "authority": "SenderAddr111111111111111111111111111111111",
               "destination": "WatchedUsdcAta11111111111111111111111111111",
-              "mint": "EPjFWdd5AufqSSqeM3o8ehrncRQdVppgfQAHc2sKeaiA",
+              "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
               "source": "SenderUsdcAta111111111111111111111111111111",
               "tokenAmount": {
                 "amount": "7000000",

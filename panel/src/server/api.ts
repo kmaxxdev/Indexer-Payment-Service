@@ -497,7 +497,7 @@ export function createApp(d: Deps): Hono<Env> {
 
   api.post('/projects/:slug/chains/:chain/test', async (c) => {
     const cfg = d.projects.chainConfig(slugOf(c), c.req.param('chain'));
-    return c.json(await d.projectDb.test(cfg.projectId, cfg.chain, cfg.url, cfg.sql, cfg.walletsSql));
+    return c.json(await d.projectDb.test(cfg.projectId, cfg.chain, cfg.url, cfg.sql, cfg.walletsSql, cfg.serviceSql));
   });
 
   api.post('/projects/:slug/rotate', async (c) => {

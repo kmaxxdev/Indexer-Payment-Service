@@ -27,6 +27,10 @@ pub struct TenantCfg {
     /// `TENANT_<id>_TOKEN_SHA256`: sha256 of the project token, which may call this tenant's watch
     /// routes only (see `auth.rs`). None = no project token.
     pub token_sha256: Option<TokenHash>,
+    /// `TENANT_<id>_SERVICE_SQL`: the tenant's service wallets (rows of type, address), merged into
+    /// its treasury / hotwallet / gaswallet groups at boot and on every reload. None = not loaded
+    /// (they only arrive through `POST /watch`).
+    pub service_sql: Option<String>,
 }
 
 /// `HUB_DEPOSITS_STREAM` (+ `HUB_DEPOSITS_MAXLEN`): every deposit written to a tenant stream is
@@ -121,25 +125,21 @@ pub struct Config {
     pub max_qps: f64,
     pub start_block: Option<u64>,
     pub tokens: Vec<TokenSpec>,
-    pub bloom_capacity: usize,
     pub port: u16,
     /// The indexer's OWN Redis/Dragonfly: the follower cursor (`tron:cursor:*`) and every
     /// tenant's output stream. NOT the tenants' project Redises — projects connect here to
     /// read their own stream.
     pub dragonfly_url: String,
-    /// The tenants (projects) served. Always ≥ 1 (legacy fallback synthesizes tenant 0).
+    /// The tenants (projects) served. Empty when `TENANT_IDS` is unset (scans, emits nothing).
     pub tenants: Vec<TenantCfg>,
     /// The tenant id used by `/watch` when no `?name=` is given (owner's request: 0).
     pub default_tenant_id: u32,
 }
 
 /// Default watched-address query — points at the host app's (Prisma-owned)
-/// deposit-address table. Override per-tenant with `TENANT_<N>_SQL` (or the legacy
-/// `WATCHED_QUERY`) for any other schema.
+/// deposit-address table. Override per-tenant with `TENANT_<N>_SQL` for any other schema.
 const DEFAULT_WATCHED_QUERY: &str =
     "SELECT address FROM deposit_address WHERE network = 'tron' AND status = 'ACTIVE'";
-
-const DEFAULT_DATABASE_URL: &str = "postgresql://meridian:meridian@127.0.0.1:20010/meridian_db";
 
 /// Hard cap on tenants: the matcher packs owners into a `u64` bitmask (one bit per tenant),
 /// so at most 64 tenants can share one indexer. Far above any realistic project count.
@@ -182,15 +182,18 @@ fn parse_env_opt<T: std::str::FromStr>(key: &str) -> Option<T> {
 /// - `TENANT_IDS` set (e.g. `0,1`) → multi-tenant: for each id read
 ///   `TENANT_<id>_NAME` (required), `TENANT_<id>_DATABASE_URL` (required),
 ///   `TENANT_<id>_SQL` (defaults to the deposit_address query),
-///   `TENANT_<id>_STREAM` (defaults to `tron:deposits:<name>`).
-/// - `TENANT_IDS` unset → legacy single-tenant: one tenant (id 0) using the old
-///   `DATABASE_URL` + `WATCHED_QUERY`, name `TENANT_0_NAME` (default "default"),
-///   stream `TENANT_0_STREAM` (default `tron:deposits`) — i.e. byte-for-byte the old
-///   behaviour, so an un-migrated deploy keeps working.
+///   `TENANT_<id>_STREAM` (defaults to `tron:deposits:<name>`),
+///   `TENANT_<id>_SERVICE_SQL` (optional; unset = no service wallets from SQL).
+/// - `TENANT_IDS` unset or empty → zero tenants: the follower scans the chain but emits nothing.
+///   (The old single-tenant fallback on `DATABASE_URL` + `WATCHED_QUERY` is gone: every
+///   deploy sets `TENANT_IDS`, and a shared `.env` always carries some other service's
+///   `DATABASE_URL`, which silently made a tenant "default" on stream `tron:deposits`.)
 ///
 /// Returns `(tenants, default_tenant_id)`. Fail-closed on missing required vars,
 /// duplicate ids/names, or too many tenants.
-fn parse_tenants() -> anyhow::Result<(Vec<TenantCfg>, u32)> {
+pub fn parse_tenants(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
+    // Empty = unset, as `env_opt` (the hub panel writes `TENANT_IDS=` for a chain no project uses).
+    let env_opt = |k: &str| get(k).filter(|s| !s.is_empty());
     let raw_ids = env_opt("TENANT_IDS");
     let ids: Vec<u32> = match &raw_ids {
         Some(s) => {
@@ -216,23 +219,11 @@ fn parse_tenants() -> anyhow::Result<(Vec<TenantCfg>, u32)> {
             raw_ids.is_none(),
             "TENANT_IDS is set but lists no valid tenant ids — fail-closed (unset it entirely to boot with zero tenants)"
         );
-        // TENANT_IDS absent → two sub-cases:
-        //  - the legacy single-tenant vars are EXPLICITLY set → one back-compat tenant 0
-        //    (an un-migrated deploy keeps working, byte-for-byte: DATABASE_URL + WATCHED_QUERY,
-        //    stream `tron:deposits`);
-        //  - nothing set → ZERO tenants. The indexer still boots and the follower scans the
-        //    chain, but matches/emits nothing. This lets you stand the base up first (node +
-        //    Dragonfly) and add tenants (TENANT_IDS + TENANT_<N>_*) with a restart later.
-        let legacy = env_opt("DATABASE_URL").is_some() || env_opt("WATCHED_QUERY").is_some();
-        if legacy {
-            tenants.push(TenantCfg {
-                id: 0,
-                name: env_or("TENANT_0_NAME", "default"),
-                database_url: env_or("DATABASE_URL", DEFAULT_DATABASE_URL),
-                sql: env_opt("WATCHED_QUERY").unwrap_or_else(|| DEFAULT_WATCHED_QUERY.to_string()),
-                stream: env_or("TENANT_0_STREAM", "tron:deposits"),
-                token_sha256: parse_tenant_token(&process_env, 0)?,
-            });
+        // TENANT_IDS absent → ZERO tenants. The indexer still boots and the follower scans the
+        // chain, but matches/emits nothing. This lets you stand the base up first (node +
+        // Dragonfly) and add tenants (TENANT_IDS + TENANT_<N>_*) with a restart later.
+        if env_opt("WATCHED_QUERY").is_some() {
+            tracing::warn!("WATCHED_QUERY is no longer read — set TENANT_IDS and TENANT_<N>_SQL instead");
         }
         return Ok((tenants, 0));
     }
@@ -253,8 +244,9 @@ fn parse_tenants() -> anyhow::Result<(Vec<TenantCfg>, u32)> {
             .unwrap_or_else(|| DEFAULT_WATCHED_QUERY.to_string());
         let stream = env_opt(&format!("TENANT_{id}_STREAM"))
             .unwrap_or_else(|| format!("tron:deposits:{name}"));
-        let token_sha256 = parse_tenant_token(&process_env, *id)?;
-        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256 });
+        let service_sql = env_opt(&format!("TENANT_{id}_SERVICE_SQL"));
+        let token_sha256 = parse_tenant_token(get, *id)?;
+        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256, service_sql });
     }
 
     // Reject duplicate ids, names, AND resolved streams — all three are identity keys
@@ -314,7 +306,7 @@ impl Config {
         anyhow::ensure!(!http_endpoints.is_empty(), "at least one TRON_HTTP_ENDPOINTS is required");
 
         let tokens = parse_tokens(&network, env_opt("TRON_TOKENS"))?;
-        let (tenants, default_tenant_id) = parse_tenants()?;
+        let (tenants, default_tenant_id) = parse_tenants(&process_env)?;
         let hub = parse_hub(&process_env)?;
         check_hub(hub.as_ref(), &tenants)?;
 
@@ -336,9 +328,8 @@ impl Config {
             max_qps: parse_env("TRON_MAX_QPS", 12.0f64),
             start_block: parse_env_opt("TRON_START_BLOCK"),
             tokens,
-            bloom_capacity: env_or("TRON_BLOOM_CAPACITY", "20000000").parse().unwrap_or(20_000_000),
-            port: env_or("INDEXER_PORT", "20040").parse().unwrap_or(20040),
-            dragonfly_url: env_or("DRAGONFLY_URL", "redis://127.0.0.1:20011"),
+            port: parse_env("INDEXER_PORT", 21040u16),
+            dragonfly_url: env_or("DRAGONFLY_URL", "redis://127.0.0.1:21011"),
             tenants,
             default_tenant_id,
         })
@@ -413,9 +404,49 @@ mod tests {
         for bad in ["0", "-1", "lots"] {
             assert!(parse_hub(&env(&[("HUB_DEPOSITS_STREAM", "hub:deposits"), ("HUB_DEPOSITS_MAXLEN", bad)])).unwrap_err().to_string().contains("HUB_DEPOSITS_MAXLEN"));
         }
-        let t = TenantCfg { id: 0, name: "zenith".into(), database_url: String::new(), sql: String::new(), stream: "tron:deposits:zenith".into(), token_sha256: None };
+        let t = TenantCfg { id: 0, name: "zenith".into(), database_url: String::new(), sql: String::new(), stream: "tron:deposits:zenith".into(), token_sha256: None, service_sql: None };
         let hub = |s: &str| HubCfg { stream: s.into(), maxlen: 1 };
         assert!(check_hub(Some(&hub("hub:deposits")), std::slice::from_ref(&t)).is_ok());
         assert!(check_hub(Some(&hub("tron:deposits:zenith")), &[t]).is_err());
+    }
+
+    #[test]
+    fn an_empty_or_absent_tenant_list_means_zero_tenants() {
+        // the hub panel writes `TENANT_IDS=` for a chain no project uses (its wrapper turns '' into
+        // `unset`, but the compose env alone may still carry the empty value): both boot empty
+        for e in [env(&[]), env(&[("TENANT_IDS", "")])] {
+            let (tenants, default_id) = parse_tenants(&e).unwrap();
+            assert!(tenants.is_empty());
+            assert_eq!(default_id, 0);
+        }
+        // leftovers of a removed project and the old single-tenant keys do not resurrect a tenant
+        let e = env(&[
+            ("TENANT_IDS", ""),
+            ("TENANT_0_NAME", "zenith"),
+            ("TENANT_0_DATABASE_URL", "postgresql://u:p@db/zenith"),
+            ("DATABASE_URL", "postgresql://u:p@db/other"),
+            ("WATCHED_QUERY", "SELECT address FROM x"),
+        ]);
+        assert!(parse_tenants(&e).unwrap().0.is_empty());
+        // a value that is set but lists nothing is still a misconfig (fail-closed)
+        for bad in [",", " ", " , "] {
+            assert!(parse_tenants(&env(&[("TENANT_IDS", bad)])).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_service_query_is_optional_and_read_like_the_deposit_query() {
+        let base = [("TENANT_IDS", "0,3"), ("TENANT_0_NAME", "zenith"), ("TENANT_0_DATABASE_URL", "postgresql://a"), ("TENANT_3_NAME", "polaris"), ("TENANT_3_DATABASE_URL", "postgresql://b")];
+        let sql = r#"SELECT "type", address FROM service_wallet WHERE network='tron'"#;
+        let mut pairs = base.to_vec();
+        pairs.extend([("TENANT_0_SERVICE_SQL", sql), ("TENANT_3_SERVICE_SQL", "")]);
+        let (tenants, _) = parse_tenants(&env(&pairs)).unwrap();
+        assert_eq!(tenants[0].service_sql.as_deref(), Some(sql));
+        // empty = unset, like TENANT_<id>_SQL: no service load
+        assert_eq!(tenants[1].service_sql, None);
+        let (tenants, _) = parse_tenants(&env(&base)).unwrap();
+        assert!(tenants.iter().all(|t| t.service_sql.is_none()));
+        // the deposit query keeps its default
+        assert!(tenants[0].sql.contains("deposit_address"));
     }
 }

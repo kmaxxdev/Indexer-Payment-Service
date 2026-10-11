@@ -37,7 +37,10 @@ backfill never walk one account at the same time.
    `TONAPI_WEBHOOK_SECRET` is set (otherwise the route answers 404). The secret is the last path
    segment: `POST /ton/tonapi/:secret` with `{account_id, lt, tx_hash}`. The payload only names an
    account; it is acknowledged with 200 at once and that account is walked from its cursor (again
-   after 3 s … 96 s while an event is in progress or the walk was cut short).
+   after 3 s … 96 s while an event is in progress or the walk was cut short). Only owner addresses
+   are subscribed, so a USDT transfer with `forward_ton_amount = 0` (no transaction at the owner)
+   raises no webhook; the backfill finds it through the jetton wallet pre-check below — within one
+   pass for a hot address, within a sweep round otherwise.
 2. **Backfill** every `INDEXER_BACKFILL_INTERVAL_MS` (5 min), spending at most
    `TONAPI_RPS × interval × INDEXER_BACKFILL_RPS_SHARE` requests (150 at 1 rps, 1,500 at 10 rps):
    - **hot** first: the addresses issued / shown / credited in the last
@@ -47,10 +50,22 @@ backfill never walk one account at the same time.
      as the budget left allows (`INDEXER_BACKFILL_SWEEP_ADDRESSES`, default `auto`; a number caps it,
      `0` turns it off).
 
-   Both are **pre-checked 100 at a time**: one `POST /v2/blockchain/accounts/_bulk` returns each
-   account's `last_transaction_lt`, and only an account with a transaction above its cursor (or never
-   walked, or with a walk stopped half-way, or missing from the answer) is walked. An address that
-   never received anything costs 1/100 of a request per visit.
+   Both are **pre-checked 100 at a time**: `POST /v2/blockchain/accounts/_bulk` returns the
+   `last_transaction_lt` of each address **and of its canonical USDT jetton wallet** (up to two calls
+   per 100 addresses). The jetton wallet matters because a USDT transfer sent with
+   `forward_ton_amount = 0` leaves no transaction at the owner at all — only the jetton wallet moves
+   (the first such transfer deploys it) — and tonapi sends no webhook for the owner either. The
+   deposit is still read from the **owner's** events (same `txid`/`log_index` as always, so payments
+   dedupes it as before). A jetton wallet not cached yet (`ton:jw:<owner>`) is resolved with the
+   master's `get_wallet_address` (one request): every hot address within the pass budget, the sweep
+   at most a quarter of the budget per pass; an address not resolved yet is pre-checked on its own
+   lt only. An account is walked when the pre-check sees something its last complete backfill walk
+   did not: after that walk the stamp (owner lt, jetton wallet lt) is stored in
+   `ton:bf:seen:<addr>` (30 d), and a second complete walk at least 2 min later with the same stamp
+   confirms it (tonapi's event index can lag the raw account a little); from then on the account is
+   skipped until either lt moves. A walk stopped half-way, an account missing from the answer, or a
+   failed pre-check always walk. An address that never received anything costs 1/100 of a request
+   per visit (2/100 once its jetton wallet is resolved), plus one request once to resolve it.
 
 **Rate limit.** Every tonapi call (walks, pre-checks, get-methods, subscriptions, webhook
 management) takes a token from one bucket of `TONAPI_RPS` a second (burst: one second's worth). A
@@ -81,8 +96,8 @@ dedupes what it already recorded.
 ## Env (repo-root `.env`; the service loads `./.env` then `../../.env`)
 
 A `TON_`-prefixed key overrides the generic one (also `TON_TENANT_IDS`, `TON_TENANT_<id>_*`). The
-repo-root `.env` is shared with the TRON indexer in dev, so its `TENANT_IDS`, `TENANT_<n>_SQL` and
-`TENANT_<n>_STREAM` (TRON's) are **not loaded from that file** — use the `TON_` forms there. The
+repo-root `.env` is shared with the TRON indexer in dev, so its `TENANT_IDS`, `TENANT_<n>_SQL`,
+`TENANT_<n>_SERVICE_SQL`, `TENANT_<n>_STREAM` and `TENANT_<n>_TOKEN_SHA256` (TRON's) are **not loaded from that file** — use the `TON_` forms there. The
 process env (Coolify, compose) is read as is. Tenant keys: see
 [Shared multi-tenant deployment](#shared-multi-tenant-deployment); the rows below are the
 single-tenant setup (`TENANT_IDS` unset).
@@ -99,6 +114,7 @@ single-tenant setup (`TENANT_IDS` unset).
 | `TONAPI_WEBHOOK_SECRET` | — | Last path segment of the receiver; empty ⇒ receiver and provider sync off |
 | `TON_TENANT_0_NAME` / `TENANT_0_NAME` | `appzenith` | Tenant name (single-tenant setup) |
 | `TON_TENANT_0_SQL` | `SELECT address FROM deposit_address WHERE network='ton' AND status='ACTIVE'` | Cold-load query (any TON form; normalized; single-tenant setup: prefixed-only) |
+| `TON_TENANT_0_SERVICE_SQL` | — (no service load) | Service-wallet query, see `TENANT_<id>_SERVICE_SQL` below (single-tenant setup: prefixed-only) |
 | `TON_TENANT_0_STREAM` | `ton:deposits:appzenith` | Output stream (single-tenant setup: prefixed-only) |
 | `TON_TENANT_0_DATABASE_URL` / `TENANT_0_DATABASE_URL` / `DATABASE_URL` | — | Read-only Postgres (single-tenant setup). None of them and no `TENANT_IDS` ⇒ zero tenants: boots, serves `/health`, emits nothing |
 | `DRAGONFLY_URL` | `redis://127.0.0.1:21011` | The indexer's own state + every tenant's output stream |
@@ -112,8 +128,11 @@ single-tenant setup (`TENANT_IDS` unset).
 | `TON_INDEXER_BACKFILL_SINCE_MS` / `INDEXER_BACKFILL_SINCE_MS` | `0` | Ignore events older than this unix ms (0 = whole history) |
 
 **tonapi cost.** A walk: one events call when nothing is new, one more per 100 new events, plus one
-`get_wallet_address` per owner the first time a USDT transfer to it is seen. A pre-check: one call
-per 100 addresses. A subscription flush: one call per `TONAPI_SUBSCRIBE_BATCH` new addresses.
+`get_wallet_address` per owner the first time a USDT transfer to it is seen. A pre-check: up to two
+calls per 100 addresses (owners + their resolved jetton wallets), plus one `get_wallet_address` per
+address whose jetton wallet is not cached (the sweep spends at most a quarter of a pass's budget on
+those). An account with new activity is walked twice (the second walk confirms the stamp), then
+skipped until something moves again. A subscription flush: one call per `TONAPI_SUBSCRIBE_BATCH` new addresses.
 Load and sweep times at 10k / 100k / 1M addresses: [docs/payments.md](../../docs/payments.md#ton-at-scale-batched-tonapi-subscriptions-2026-09-29).
 
 **Public URL:** tonapi must reach the receiver. In dev run `pnpm tunnel:up` (`infra/cloudflared.yml`
@@ -142,6 +161,8 @@ unset ⇒ loopback callers only); max 10 000 addresses per request.
   watched while another tenant owns it).
 - `POST /reload[?name=]` — re-run that tenant's SQL, or every tenant's when absent; `{rows, new,
   watched, tenants:[{tenant, rows, new, deposits} | {tenant, error}]}`, 503 when a query failed.
+  With a service SQL each entry also has `services: {rows, added:{treasury,hotwallet,gaswallet},
+  other_type, invalid} | {error}` (a failed service SQL never makes it a 503).
 - `POST /provider/resync` (admin), `POST /ton/tonapi/:secret` (the tonapi receiver, one for all tenants).
 
 ### Project tokens and the hub deposit copy (v2)
@@ -185,11 +206,28 @@ shared by all tenants. The USDT check (master + the owner's canonical jetton wal
 | `TENANT_<id>_NAME` | required | The name: `?name=`, the stream suffix, the `tenant` stream field. Unique (case-insensitive) |
 | `TENANT_<id>_DATABASE_URL` | required | The tenant's own Postgres, read-only |
 | `TENANT_<id>_SQL` | `SELECT address FROM deposit_address WHERE network='ton' AND status='ACTIVE'` | First column = address in any TON form |
+| `TENANT_<id>_SERVICE_SQL` | — (no service load) | Service wallets, see below |
 | `TENANT_<id>_STREAM` | `ton:deposits:<name>` | Unique per tenant |
 
 Each key may be given `TON_`-prefixed (it wins). Duplicate ids, names or streams, a missing
 required key, or more than 64 tenants ⇒ boot fails. Everything else (`DRAGONFLY_URL`,
 `INDEXER_ADMIN_TOKEN`, `TONAPI_*`, `INDEXER_*`) is global.
+
+**Service wallets from SQL** (`TENANT_<id>_SERVICE_SQL`, optional; unset or empty ⇒ the groups come
+from `POST /watch` only, as before). Without it the treasury / hotwallet / gaswallet groups live only
+in memory and are empty after every restart until payments pushes them again (up to its 10 min
+cycle). The query returns rows `(type text, address text)`: column 1 the type, `treasury`,
+`hotwallet` or `gaswallet` (case-insensitive), column 2 the address in any TON form. Rows of another
+type, NULLs and undecodable addresses are skipped and counted in the run's one log line. It runs at
+the tenant's cold-load and at every reload (periodic and `POST /reload`), right after the deposit
+SQL, and merges into the groups through the same code path as `POST /watch` (recorded and counted in
+`/watch/count`, not watched or subscribed; merge-only: a row removed from the table stays until
+`DELETE /watch/:address` or a restart). A failure is logged as a warning and never touches the
+deposit load or the tenant's `loaded` state. For the projects' `service_wallet` table:
+
+```env
+TENANT_1_SERVICE_SQL=SELECT "type", address FROM service_wallet WHERE network='ton'
+```
 
 Example — app-zenith (`zenith`) plus another project on one indexer:
 
@@ -256,7 +294,7 @@ rebuild. Unwatched addresses stay subscribed (a notification for one is ignored)
 count), `subscribed` (our SET), `subscribed_watched`, `pending` (the next flush), `last_subscribe_at`,
 `next_subscribe_at`, `last_flush`, `last_error`; `rate`: `rps_limit`, `rps_used_1m` (total and per
 class hook / subscribe / backfill), `requests_total`, `throttled_429`; `backfill`: `budget_per_pass`,
-`last_pass` (hot, swept, checked, walked, requests), `sweep.rounds`, `sweep.last_round_s`,
+`last_pass` (hot, swept, checked, walked, jw_resolved, jw_unresolved, requests), `sweep.rounds`, `sweep.last_round_s`,
 `sweep.idle_round_s`.
 
 **Memory** at 1M watched addresses: the registry packs an address into 33 bytes in a `BTreeMap`

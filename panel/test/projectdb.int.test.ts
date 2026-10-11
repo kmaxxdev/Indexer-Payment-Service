@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import pg from 'pg';
 import { silentLogger } from '../src/server/log.ts';
 import { ProjectDb } from '../src/server/projectdb.ts';
-import { defaultSql, defaultWalletsSql } from '../src/server/projects.ts';
+import { defaultServiceSql, defaultSql, defaultWalletsSql } from '../src/server/projects.ts';
 import { dockerSkip, freePort, run, stop, waitFor } from './docker.ts';
 
 const IMAGE = 'postgres:18-alpine';
@@ -39,6 +39,8 @@ before(async () => {
     ('TBbb2', 'tron', 'ACTIVE', now() - interval '3 days', null),
     ('TCc_3', 'tron', 'INACTIVE', null, 'three'),
     ('EQton', 'ton', 'ACTIVE', now(), null)`);
+  await c.query(`CREATE TABLE service_wallet ("type" text, address text, network text)`);
+  await c.query(`INSERT INTO service_wallet VALUES ('treasury', 'TTre1', 'tron'), ('hotwallet', 'THot1', 'tron'), ('gaswallet', 'EQgas', 'ton')`);
   await c.end();
 });
 
@@ -73,6 +75,19 @@ test('test connection: the cold-load query and the wallets query counted', { ski
   assert.equal(bad.ok, false);
   assert.match(bad.error!, /^sql: relation "nope" does not exist/);
   assert.equal(bad.wallets, 3);
+});
+
+test('test connection: the service wallets query counted on its own, never failing the test', { skip }, async () => {
+  let r = await pdb.test(1, 'tron', url, defaultSql('tron'), defaultWalletsSql('tron'), defaultServiceSql('tron'));
+  assert.deepEqual([r.ok, r.service, r.serviceError], [true, 2, null]);
+  r = await pdb.test(1, 'tron', url, defaultSql('tron'), defaultWalletsSql('tron'), '');
+  assert.deepEqual([r.ok, r.service, r.serviceError], [true, null, null]); // off: not run
+  r = await pdb.test(1, 'tron', url, defaultSql('tron'), defaultWalletsSql('tron'), 'SELECT address FROM service_wallet');
+  assert.equal(r.ok, true);
+  assert.match(r.serviceError!, /^serviceSql: column s\.type does not exist/);
+  r = await pdb.test(1, 'tron', url, defaultSql('tron'), defaultWalletsSql('tron'), `SELECT 'cold' AS "type", address FROM service_wallet`);
+  assert.deepEqual([r.ok, r.service], [true, 3]);
+  assert.match(r.serviceError!, /3 row\(s\) without an address or with a type other than/);
 });
 
 test('read-only: writes fail, a data-modifying CTE fails, a smuggled second statement fails, the rows stay', { skip }, async () => {

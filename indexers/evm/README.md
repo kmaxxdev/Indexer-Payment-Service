@@ -70,7 +70,8 @@ only: it never holds keys, never credits.
   consumer dedupes it). A boot rewind cannot tell: the previous run's reads died with it.
   `EVM_FINALITY=finalized` (the default) never reorgs.
 - **First boot** starts at the final head (`EVM_START_BLOCK` overrides when there is no saved
-  cursor). A **restart** cold-loads every tenant's addresses, then resumes `EVM_BOOT_REWIND` blocks
+  cursor). A **restart** cold-loads every tenant's addresses (and service wallets, with
+  `TENANT_<id>_SERVICE_SQL`), then resumes `EVM_BOOT_REWIND` blocks
   (default: the window) before the saved cursor: the previous run's window died with it, and with
   it the transfers it had read to addresses that were not watched yet (an address that both the
   api ping and the payments push missed reaches the indexer only with the next reload). Read
@@ -288,14 +289,15 @@ longer `EVM_POLL_MS` (e.g. 15000) cuts them five-fold, at the price of USDT depo
 | `INDEXER_ADMIN_TOKEN` (`EVM_INDEXER_ADMIN_TOKEN` wins) | unset | registry guard, every route and tenant; unset = loopback only (and project tokens) |
 | `INDEXER_RELOAD_INTERVAL_MS` (`EVM_RELOAD_INTERVAL_MS` wins) | 3600000 | tenant SQL re-run, at most half the window span (bsc: 30 min), never below 5 min; 0 disables |
 | `TENANT_IDS`, `TENANT_<id>_NAME` / `_DATABASE_URL` / `_SQL` / `_STREAM` | — | as the TRON indexer; `EVM_TENANT_*` wins. SQL default `SELECT address FROM deposit_address WHERE network='<chain>' AND status='ACTIVE'`, stream default `<chain>:deposits:<name>`; a stream named after another network refuses to start |
+| `TENANT_<id>_SERVICE_SQL` (`EVM_` form wins) | unset = none | the project's service wallets, read from the tenant's database at boot (right after the deposits SQL; when that fails, with its retry a few seconds later) and at every reload (periodic and `/reload`). Rows `(type text, address text)`: type `treasury` / `hotwallet` / `gaswallet` in any case, the address in any case as `/watch` takes it; other types and unparsable addresses are skipped and counted in one log line. Merged (never removed) into the tenant's service groups exactly as a `POST /watch` push of them: the same back-fill from the window, `/watch/count` counts them, balances mode leaves them out as before. A failure is a warning and changes nothing else (the deposit load, `loaded`, the cursor). The hub sets `SELECT "type", address FROM service_wallet WHERE network='<chain>'` |
 | `TENANT_<id>_TOKEN_SHA256` (`EVM_` form wins) | unset | sha256 of the project's token, 64 lower-case hex digits (anything else, or two tenants with one hash, refuses to start): that token may use the `/watch` routes of this tenant only (Registry API) |
 | `HUB_DEPOSITS_STREAM` (`EVM_` form wins) | unset = off | every deposit is also written there (e.g. `hub:deposits`), same fields, same MULTI/EXEC as the tenant's stream; may not be a tenant's stream |
 | `HUB_DEPOSITS_MAXLEN` (`EVM_` form wins) | 1000000 | `XADD … MAXLEN ~ n` on the hub stream (the tenant streams are never trimmed) |
 | `RUST_LOG` | `info,evm_indexer=debug` | |
 
 Locally `.env` and `../../.env` are loaded without overriding the process environment and without
-the TRON indexer's `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_STREAM` / `TENANT_<n>_TOKEN_SHA256`
-(use `EVM_TENANT_*` there).
+the TRON indexer's `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_SERVICE_SQL` / `TENANT_<n>_STREAM` /
+`TENANT_<n>_TOKEN_SHA256` (use `EVM_TENANT_*` there).
 `.env.example` lists the block.
 
 ## Stream message
@@ -361,8 +363,11 @@ a node that ignores the override, the follower reading no full block, `/health`;
 run the reader's bytecode in a minimal EVM and cover bisection, the accounting of a block and the
 baseline codec, and the OP-stack `l1Fee`. `tests/db.rs` uses `appzenith_evm_ix_test` and Redis db
 13 (`EVM_TEST_REDIS_URL` points it at another server, e.g. a throwaway
-`docker.dragonflydb.io/dragonflydb/dragonfly`; skipped when unreachable), including a reload
-whose query fails after its first batch, the baseline store (12 000 entries through one MULTI)
+`docker.dragonflydb.io/dragonflydb/dragonfly`, `EVM_TEST_PG_URL` at a throwaway Postgres, where
+the default-query test skips for want of the schema; skipped when unreachable), including a reload
+whose query fails after its first batch, the service-wallet query (case-insensitive types, the rest
+counted, merge-only, `/watch/count`, a `/reload` back-filling a treasury, a failing one leaving the
+tenant's first load alone), the baseline store (12 000 entries through one MULTI)
 and the hub copy (same fields, MAXLEN, a failed hub write fails the emit). `tests/live_rpc.rs`
 reads publicnode / bsc-dataseed and is
 `#[ignore]`d (it also checks the bloom codec against a real header and the block-hash

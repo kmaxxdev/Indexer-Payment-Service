@@ -4,7 +4,7 @@
 //! the instances differ only in `EVM_CHAIN` and their RPC / Dragonfly URLs.
 //!
 //! Tenants follow the tron-indexer scheme (`TENANT_IDS`, `TENANT_<id>_NAME` / `_DATABASE_URL` /
-//! `_SQL` / `_STREAM` / `_TOKEN_SHA256`); an `EVM_`-prefixed key wins over the plain one. Invalid
+//! `_SQL` / `_SERVICE_SQL` / `_STREAM` / `_TOKEN_SHA256`); an `EVM_`-prefixed key wins over the plain one. Invalid
 //! values refuse to start rather than fall back to a default: a wrong finality or token table moves
 //! money.
 
@@ -292,6 +292,10 @@ pub struct TenantCfg {
     pub name: String,
     pub database_url: String,
     pub sql: String,
+    /// `TENANT_<id>_SERVICE_SQL`: rows of `(type, address)` merged into the tenant's treasury /
+    /// hotwallet / gaswallet groups at every load. None (unset or empty): those groups come from
+    /// `/watch` pushes only.
+    pub service_sql: Option<String>,
     pub stream: String,
     /// sha256 of the project's own token (`TENANT_<id>_TOKEN_SHA256`): a request carrying that
     /// token may use the `/watch` routes of this tenant only.
@@ -359,6 +363,7 @@ impl std::fmt::Debug for TenantCfg {
             .field("name", &self.name)
             .field("database_url", &"<redacted>")
             .field("sql", &self.sql)
+            .field("service_sql", &self.service_sql)
             .field("stream", &self.stream)
             .field("token_sha256", &self.token_sha256.map(|_| "<set>"))
             .finish()
@@ -426,7 +431,7 @@ fn parse_bool(key: &str, v: &str) -> anyhow::Result<bool> {
 }
 
 /// Keys that the repo's `.env` files share with the TRON indexer (`TENANT_IDS`, `TENANT_<n>_SQL`,
-/// `TENANT_<n>_STREAM` there carry a TRON query and a TRON stream; `TENANT_<n>_TOKEN_SHA256` names
+/// `TENANT_<n>_SERVICE_SQL`, `TENANT_<n>_STREAM` there carry TRON queries and a TRON stream; `TENANT_<n>_TOKEN_SHA256` names
 /// the project TRON's tenant n is, not ours). They are never imported from a `.env` file, only from
 /// the real process environment (Docker, Coolify), where each service has its own. In a `.env` use
 /// `EVM_TENANT_IDS` / `EVM_TENANT_<n>_*`, which are never skipped.
@@ -436,7 +441,7 @@ pub fn tron_owned_key(key: &str) -> bool {
     }
     let Some(rest) = key.strip_prefix("TENANT_") else { return false };
     let Some((id, field)) = rest.split_once('_') else { return false };
-    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && matches!(field, "SQL" | "STREAM" | "TOKEN_SHA256")
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && matches!(field, "SQL" | "SERVICE_SQL" | "STREAM" | "TOKEN_SHA256")
 }
 
 /// Load `.env` (dotenvy searches the parent directories too, so under `services/evm-indexer` this
@@ -533,7 +538,8 @@ pub fn parse_token_sha256(key: &str, v: &str) -> anyhow::Result<[u8; 32]> {
 ///
 /// - `EVM_TENANT_IDS` (or `TENANT_IDS`) set, e.g. `0,1` → per id `TENANT_<id>_NAME` (required),
 ///   `TENANT_<id>_DATABASE_URL` (required), `TENANT_<id>_SQL` (default: the chain's
-///   deposit_address query), `TENANT_<id>_STREAM` (default `<chain>:deposits:<name>`),
+///   deposit_address query), `TENANT_<id>_SERVICE_SQL` (optional: `(type, address)` rows for
+///   the service groups), `TENANT_<id>_STREAM` (default `<chain>:deposits:<name>`),
 ///   `TENANT_<id>_TOKEN_SHA256` (optional); each also as `EVM_TENANT_<id>_*`, which wins.
 /// - unset → zero tenants: the indexer boots, follows the chain and emits nothing until tenants
 ///   are configured and it is restarted.
@@ -561,6 +567,7 @@ pub fn parse_tenants(env: Env, chain: Chain) -> anyhow::Result<(Vec<TenantCfg>, 
         let database_url = evm_or(env, &key("DATABASE_URL"))
             .ok_or_else(|| anyhow::anyhow!("TENANT_{id}_DATABASE_URL is required (TENANT_IDS lists {id})"))?;
         let sql = evm_or(env, &key("SQL")).unwrap_or_else(|| default_sql.clone());
+        let service_sql = evm_or(env, &key("SERVICE_SQL"));
         let stream = evm_or(env, &key("STREAM")).unwrap_or_else(|| format!("{}:deposits:{name}", chain.name()));
         if let Some((prefix, _)) = stream.split_once(':') {
             anyhow::ensure!(
@@ -573,7 +580,7 @@ pub fn parse_tenants(env: Env, chain: Chain) -> anyhow::Result<(Vec<TenantCfg>, 
             Some(v) => Some(parse_token_sha256(&key("TOKEN_SHA256"), &v)?),
             None => None,
         };
-        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256 });
+        tenants.push(TenantCfg { id: *id, name, database_url, sql, service_sql, stream, token_sha256 });
     }
 
     // id → default / ordering, name → /watch routing, stream → delivery: two tenants sharing any of
@@ -1051,6 +1058,22 @@ mod tests {
         assert_eq!(t.database_url, "postgresql://y");
         assert_eq!(t.stream, "bsc:deposits:appzenith");
         assert_eq!(t.sql, "SELECT address FROM deposit_address WHERE network='bsc' AND status='ACTIVE'");
+        assert_eq!(t.service_sql, None, "no service query unless one is configured");
+    }
+
+    #[test]
+    fn the_service_query_is_optional_and_the_prefixed_key_wins() {
+        let base = [("EVM_CHAIN", "bsc"), ("TENANT_IDS", "0"), ("TENANT_0_NAME", "appzenith"), ("TENANT_0_DATABASE_URL", "postgresql://x")];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            Config::from(&env_of(&v)).unwrap().tenants[0].service_sql.clone()
+        };
+        let q = r#"SELECT "type", address FROM service_wallet WHERE network='bsc'"#;
+        assert_eq!(with(&[("TENANT_0_SERVICE_SQL", q)]).as_deref(), Some(q));
+        assert_eq!(with(&[("TENANT_0_SERVICE_SQL", "SELECT 1"), ("EVM_TENANT_0_SERVICE_SQL", q)]).as_deref(), Some(q));
+        assert_eq!(with(&[("TENANT_0_SERVICE_SQL", "  ")]), None, "empty = no service load");
+        assert_eq!(with(&[("EVM_TENANT_0_SERVICE_SQL", ""), ("TENANT_0_SERVICE_SQL", q)]).as_deref(), Some(q), "an empty prefixed key falls back");
     }
 
     #[test]
@@ -1091,6 +1114,8 @@ mod tests {
     fn tron_owned_keys_are_recognised() {
         assert!(tron_owned_key("TENANT_IDS"));
         assert!(tron_owned_key("TENANT_0_SQL"));
+        assert!(tron_owned_key("TENANT_0_SERVICE_SQL"));
+        assert!(!tron_owned_key("EVM_TENANT_0_SERVICE_SQL"));
         assert!(tron_owned_key("TENANT_12_STREAM"));
         assert!(tron_owned_key("TENANT_3_TOKEN_SHA256"));
         assert!(!tron_owned_key("EVM_TENANT_3_TOKEN_SHA256"));

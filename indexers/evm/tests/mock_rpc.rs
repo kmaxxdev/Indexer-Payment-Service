@@ -3,7 +3,7 @@
 //! re-reading, range splitting, a short `eth_getLogs` answer completed by block hash, the reorg
 //! rewind (and a transfer it brings back under another log index), the boot rewind, in-process
 //! restarts, the tenant-load hold, failover and the chain-id refusal, the registry API and its
-//! project tokens.
+//! project tokens, a tenant without a service-wallet query.
 
 mod common;
 
@@ -15,6 +15,7 @@ use common::*;
 use evm_indexer::follower::{self, FollowerState, Scope, READ_RETRY_MAX};
 use evm_indexer::provider::RpcProvider;
 use evm_indexer::stats::Stats;
+use evm_indexer::matcher::Group;
 use evm_indexer::{emit, evm};
 
 fn w(n: u8) -> String {
@@ -666,6 +667,22 @@ async fn registry_api_and_health() {
     // an unknown tenant is refused
     let r = http.post(format!("{api}/watch?name=other")).json(&serde_json::json!({"deposits": [w(0x12)]})).send().await.unwrap();
     assert_eq!(r.status(), 400);
+}
+
+#[tokio::test]
+async fn without_a_service_query_nothing_runs() {
+    let (_node, url) = serve(chain(), 103).await;
+    // the harness's tenant database is unreachable: a query would fail (after the pool's timeout)
+    let h = harness(&url, &[("TENANT_0_SERVICE_SQL", "")], &[w(0x11)], true);
+    assert_eq!(h.app.tenants[0].service_sql, None, "empty = unset");
+    h.app.matcher.add_grouped([0x88; 20], 0, Group::Treasury);
+    let (guard, logs) = capture_logs();
+    let t0 = std::time::Instant::now();
+    assert!(evm_indexer::reload_service(&h.app, 0).await.is_none());
+    assert!(t0.elapsed() < Duration::from_secs(1), "no database round trip");
+    drop(guard);
+    assert!(!logs.text().contains("service wallet"), "{}", logs.text());
+    assert_eq!((h.app.matcher.count_group(0, Group::Deposits), h.app.matcher.count_group(0, Group::Treasury)), (1, 1), "the groups are kept");
 }
 
 #[tokio::test]

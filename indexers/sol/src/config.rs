@@ -29,6 +29,9 @@ pub struct TenantCfg {
     pub name: String,
     pub database_url: String,
     pub sql: String,
+    /// `TENANT_<id>_SERVICE_SQL`: rows (type, address) merged into the service groups at every
+    /// load, as `/watch` would. None (unset or empty) = no service load.
+    pub service_sql: Option<String>,
     pub stream: String,
     /// `TENANT_<id>_TOKEN_SHA256` (`SOL_` form wins): sha256 of the project token, which may call
     /// this tenant's watch routes only (see `auth.rs`). None = no project token.
@@ -81,18 +84,19 @@ fn token(env: Env, keys: &[&str]) -> anyhow::Result<Option<TokenHash>> {
 }
 
 /// Keys that the repo's `.env` files share with the TRON indexer (`TENANT_IDS`, `TENANT_<n>_SQL`,
-/// `TENANT_<n>_STREAM` there carry a TRON query and a TRON stream; `TENANT_<n>_TOKEN_SHA256` the
-/// project token of TRON's tenant n, which need not be ours). The Solana indexer does not
-/// import them from any `.env` file — only from the real process environment (Docker, Coolify),
-/// where each service has its own. In a `.env` use `SOL_TENANT_IDS` / `SOL_TENANT_<n>_SQL` /
-/// `SOL_TENANT_<n>_STREAM` / `SOL_TENANT_<n>_TOKEN_SHA256`, which are never skipped.
+/// `TENANT_<n>_SERVICE_SQL`, `TENANT_<n>_STREAM` there carry TRON queries and a TRON stream;
+/// `TENANT_<n>_TOKEN_SHA256` the project token of TRON's tenant n, which need not be ours). The
+/// Solana indexer does not import them from any `.env` file — only from the real process
+/// environment (Docker, Coolify), where each service has its own. In a `.env` use `SOL_TENANT_IDS`
+/// / `SOL_TENANT_<n>_SQL` / `SOL_TENANT_<n>_SERVICE_SQL` / `SOL_TENANT_<n>_STREAM` /
+/// `SOL_TENANT_<n>_TOKEN_SHA256`, which are never skipped.
 pub fn tron_owned_key(key: &str) -> bool {
     if key == "TENANT_IDS" {
         return true;
     }
     let Some(rest) = key.strip_prefix("TENANT_") else { return false };
     let Some((id, field)) = rest.split_once('_') else { return false };
-    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && matches!(field, "SQL" | "STREAM" | "TOKEN_SHA256")
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && matches!(field, "SQL" | "SERVICE_SQL" | "STREAM" | "TOKEN_SHA256")
 }
 
 /// Load `.env` (dotenvy searches the parent directories too, so under `services/sol-indexer` this
@@ -143,10 +147,11 @@ fn sol(env: Env, key: &str) -> Option<String> {
 ///
 /// - `TENANT_IDS` (or `SOL_TENANT_IDS`) set, e.g. `0,1` → multi-tenant: per id
 ///   `TENANT_<id>_NAME` (required), `TENANT_<id>_DATABASE_URL` (required), `TENANT_<id>_SQL`
-///   (default [`DEFAULT_SQL`]), `TENANT_<id>_STREAM` (default `solana:deposits:<name>`); each also
-///   as `SOL_TENANT_<id>_*`, which wins.
+///   (default [`DEFAULT_SQL`]), `TENANT_<id>_SERVICE_SQL` (optional), `TENANT_<id>_STREAM` (default
+///   `solana:deposits:<name>`); each also as `SOL_TENANT_<id>_*`, which wins.
 /// - unset → legacy single tenant (id 0), exactly the pre-tenant behaviour: `SOL_TENANT_0_DATABASE_URL`
-///   / `TENANT_0_DATABASE_URL` / `DATABASE_URL`, `SOL_TENANT_0_SQL` (prefixed only), name
+///   / `TENANT_0_DATABASE_URL` / `DATABASE_URL`, `SOL_TENANT_0_SQL` and `SOL_TENANT_0_SERVICE_SQL`
+///   (prefixed only), name
 ///   `SOL_TENANT_0_NAME` / `TENANT_0_NAME` (default `appzenith`), stream `SOL_TENANT_0_STREAM`
 ///   (prefixed only, default `solana:deposits:appzenith`);
 /// - unset and none of those set → zero tenants: the indexer boots, serves `/health` and
@@ -159,8 +164,9 @@ pub fn parse_tenants(env: Env) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
     let Some(raw) = raw else {
         let database_url = first(env, &["SOL_TENANT_0_DATABASE_URL", "TENANT_0_DATABASE_URL", "DATABASE_URL"]);
         let sql = first(env, &["SOL_TENANT_0_SQL"]);
+        let service_sql = first(env, &["SOL_TENANT_0_SERVICE_SQL"]);
         let stream = first(env, &["SOL_TENANT_0_STREAM"]);
-        if database_url.is_none() && sql.is_none() && stream.is_none() {
+        if database_url.is_none() && sql.is_none() && service_sql.is_none() && stream.is_none() {
             return Ok((Vec::new(), 0));
         }
         let database_url = database_url.ok_or_else(|| anyhow::anyhow!("DATABASE_URL (or TENANT_0_DATABASE_URL) is required for the single-tenant setup"))?;
@@ -169,6 +175,7 @@ pub fn parse_tenants(env: Env) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
             name: first(env, &["SOL_TENANT_0_NAME", "TENANT_0_NAME"]).unwrap_or_else(|| LEGACY_NAME.into()),
             database_url,
             sql: sql.unwrap_or_else(|| DEFAULT_SQL.into()),
+            service_sql,
             stream: stream.unwrap_or_else(|| LEGACY_STREAM.into()),
             token_sha256: token(env, &["SOL_TENANT_0_TOKEN_SHA256", "TENANT_0_TOKEN_SHA256"])?,
         };
@@ -190,9 +197,10 @@ pub fn parse_tenants(env: Env) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
         let name = name.ok_or_else(|| anyhow::anyhow!("TENANT_{id}_NAME is required (TENANT_IDS lists {id})"))?;
         let database_url = sol(env, &key("DATABASE_URL")).ok_or_else(|| anyhow::anyhow!("TENANT_{id}_DATABASE_URL is required (TENANT_IDS lists {id})"))?;
         let sql = sol(env, &key("SQL")).unwrap_or_else(|| DEFAULT_SQL.into());
+        let service_sql = sol(env, &key("SERVICE_SQL"));
         let stream = sol(env, &key("STREAM")).unwrap_or_else(|| format!("solana:deposits:{name}"));
         let token_sha256 = token(env, &[&format!("SOL_TENANT_{id}_TOKEN_SHA256"), &key("TOKEN_SHA256")])?;
-        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256 });
+        tenants.push(TenantCfg { id: *id, name, database_url, sql, service_sql, stream, token_sha256 });
     }
 
     // id → default / ordering, name → /watch routing, stream → delivery: two tenants sharing any
@@ -319,6 +327,9 @@ mod tests {
         format!("{:#}", parse(vars).unwrap_err())
     }
 
+    /// The query the hub sets for the projects' `service_wallet` table (there is no crate default).
+    const HUB_SERVICE_SQL: &str = "SELECT \"type\", address FROM service_wallet WHERE network='solana'";
+
     const DB_A: &str = "postgresql://a@db-a/a";
     const DB_B: &str = "postgresql://b@db-b/b";
 
@@ -340,8 +351,8 @@ mod tests {
         assert_eq!(
             t,
             vec![
-                TenantCfg { id: 0, name: "zenith".into(), database_url: DB_A.into(), sql: DEFAULT_SQL.into(), stream: "solana:deposits:zenith".into(), token_sha256: None },
-                TenantCfg { id: 1, name: "other".into(), database_url: DB_B.into(), sql: "SELECT pubkey FROM wallets".into(), stream: "sol:other".into(), token_sha256: None },
+                TenantCfg { id: 0, name: "zenith".into(), database_url: DB_A.into(), sql: DEFAULT_SQL.into(), service_sql: None, stream: "solana:deposits:zenith".into(), token_sha256: None },
+                TenantCfg { id: 1, name: "other".into(), database_url: DB_B.into(), sql: "SELECT pubkey FROM wallets".into(), service_sql: None, stream: "sol:other".into(), token_sha256: None },
             ]
         );
     }
@@ -374,7 +385,7 @@ mod tests {
         // the current deployments: DATABASE_URL + TENANT_0_NAME + SOL_TENANT_0_STREAM
         let (t, def) = parse(&[("DATABASE_URL", DB_A), ("TENANT_0_NAME", "zenith"), ("SOL_TENANT_0_STREAM", "solana:deposits:zenith")]).unwrap();
         assert_eq!(def, 0);
-        assert_eq!(t, vec![TenantCfg { id: 0, name: "zenith".into(), database_url: DB_A.into(), sql: DEFAULT_SQL.into(), stream: "solana:deposits:zenith".into(), token_sha256: None }]);
+        assert_eq!(t, vec![TenantCfg { id: 0, name: "zenith".into(), database_url: DB_A.into(), sql: DEFAULT_SQL.into(), service_sql: None, stream: "solana:deposits:zenith".into(), token_sha256: None }]);
         // bare DATABASE_URL: the historical defaults (stream NOT derived from the name)
         let (t, _) = parse(&[("DATABASE_URL", DB_A)]).unwrap();
         assert_eq!((t[0].name.as_str(), t[0].stream.as_str(), t[0].sql.as_str()), ("appzenith", "solana:deposits:appzenith", DEFAULT_SQL));
@@ -394,6 +405,29 @@ mod tests {
         assert_eq!((t[0].database_url.as_str(), t[0].name.as_str(), t[0].sql.as_str(), t[0].stream.as_str()), (DB_B, "sol", "SELECT 1", "solana:deposits:appzenith"));
         let (t, _) = parse(&[("DATABASE_URL", DB_A), ("SOL_TENANT_0_DATABASE_URL", DB_B)]).unwrap();
         assert_eq!(t[0].database_url, DB_B);
+    }
+
+    #[test]
+    fn service_sql_is_optional_and_parsed_like_the_deposits_sql() {
+        let svc = |vars: &[(&str, &str)]| parse(vars).unwrap().0.into_iter().map(|t| t.service_sql).collect::<Vec<_>>();
+        let base = [("TENANT_IDS", "0,1"), ("TENANT_0_NAME", "a"), ("TENANT_0_DATABASE_URL", DB_A), ("TENANT_1_NAME", "b"), ("TENANT_1_DATABASE_URL", DB_B)];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut v = base.to_vec();
+            v.extend_from_slice(extra);
+            svc(&v)
+        };
+        // unset or empty = no service load
+        assert_eq!(with(&[]), vec![None, None]);
+        assert_eq!(with(&[("TENANT_1_SERVICE_SQL", "")]), vec![None, None]);
+        // per tenant; the SOL_ form wins, an empty SOL_ value falls back to the generic one
+        assert_eq!(with(&[("TENANT_1_SERVICE_SQL", HUB_SERVICE_SQL)]), vec![None, Some(HUB_SERVICE_SQL.to_string())]);
+        assert_eq!(with(&[("TENANT_0_SERVICE_SQL", "SELECT 1"), ("SOL_TENANT_0_SERVICE_SQL", "SELECT 2")]), vec![Some("SELECT 2".to_string()), None]);
+        assert_eq!(with(&[("TENANT_0_SERVICE_SQL", "SELECT 1"), ("SOL_TENANT_0_SERVICE_SQL", "")]), vec![Some("SELECT 1".to_string()), None]);
+        // the legacy single tenant: prefixed only (the generic TENANT_0_SERVICE_SQL is TRON's)
+        assert_eq!(svc(&[("DATABASE_URL", DB_A), ("TENANT_0_SERVICE_SQL", "SELECT 1")]), vec![None]);
+        assert_eq!(svc(&[("DATABASE_URL", DB_A), ("SOL_TENANT_0_SERVICE_SQL", "SELECT 2")]), vec![Some("SELECT 2".to_string())]);
+        // like SOL_TENANT_0_SQL, it alone means "single tenant" and then needs a database
+        assert!(err(&[("SOL_TENANT_0_SERVICE_SQL", "SELECT 1")]).contains("DATABASE_URL"));
     }
 
     #[test]
@@ -428,10 +462,10 @@ mod tests {
 
     #[test]
     fn the_root_env_keeps_its_tron_tenant_keys() {
-        for k in ["TENANT_IDS", "TENANT_0_SQL", "TENANT_0_STREAM", "TENANT_12_SQL", "TENANT_3_TOKEN_SHA256"] {
+        for k in ["TENANT_IDS", "TENANT_0_SQL", "TENANT_0_STREAM", "TENANT_12_SQL", "TENANT_3_TOKEN_SHA256", "TENANT_2_SERVICE_SQL"] {
             assert!(tron_owned_key(k), "{k}");
         }
-        for k in ["TENANT_0_NAME", "TENANT_0_DATABASE_URL", "SOL_TENANT_IDS", "SOL_TENANT_0_SQL", "TENANT_X_SQL", "TENANT__SQL", "DATABASE_URL", "SOL_TENANT_3_TOKEN_SHA256"] {
+        for k in ["TENANT_0_NAME", "TENANT_0_DATABASE_URL", "SOL_TENANT_IDS", "SOL_TENANT_0_SQL", "TENANT_X_SQL", "TENANT__SQL", "DATABASE_URL", "SOL_TENANT_3_TOKEN_SHA256", "SOL_TENANT_2_SERVICE_SQL"] {
             assert!(!tron_owned_key(k), "{k}");
         }
     }

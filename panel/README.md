@@ -92,8 +92,8 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
 ## Projects (docs/PLAN.md, "v2 contract")
 
 - **Overlay**: precedence compose < mode < tenants < overrides. An indexer gets `TENANT_IDS` and
-  `TENANT_<id>_NAME|DATABASE_URL|SQL|STREAM|TOKEN_SHA256` for every enabled chain of every enabled
-  project, and `unset` for every other `TENANT_<n>_*` (n 0..63) plus the crate's prefixed variants
+  `TENANT_<id>_NAME|DATABASE_URL|SQL|SERVICE_SQL|STREAM|TOKEN_SHA256` for every enabled chain of every
+  enabled project (`SERVICE_SQL` is unset when the project switched it off), and `unset` for every other `TENANT_<n>_*` (n 0..63) plus the crate's prefixed variants
   (`SOL_`/`TON_`/`EVM_TENANT_*`, which would win). Manual overrides of these keys are refused
   (400 `managed_key`); dropping a stale one is allowed, and stale ones are inert on an indexer.
 - **Pending apply**: a project change that alters an indexer's tenants layer is recorded per
@@ -111,8 +111,16 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
   leaves a tombstone the next start drops; `default` and unknown users are never touched.
 - **Postgres**: a pool per project chain (max 2), `statement_timeout` 5 s, `BEGIN READ ONLY`, the
   extended protocol only (one statement); errors are returned as text without the URL or password.
-- **SQL input** (`sql`, `walletsSql`): folded to one line, trailing `;` dropped, must start with
-  SELECT/WITH and contain no `;`; `''` = the default (stored as null). `stream` must end with
+- **SQL input** (`sql`, `walletsSql`, `serviceSql`): folded to one line, trailing `;` dropped, must
+  start with SELECT/WITH and contain no `;`, at most 8000 characters. For `sql` and `walletsSql`, `''`
+  = the default (stored as null) and `null` = keep.
+- **Service wallets SQL** (`serviceSql`, migration 4 `project_chains.service_sql`): the indexer's
+  `TENANT_<id>_SERVICE_SQL`, rows `(type, address)` with type `treasury|hotwallet|gaswallet`, loaded on
+  every indexer start and reload so the service groups survive restarts (without it only the payments'
+  `POST /watch` fills them). Default `SELECT "type", address FROM service_wallet WHERE network='<chain>'`.
+  Three states: stored NULL = the default (input `null`, or the default text), stored `''` = off (input
+  `''` or blanks; the key is unset), anything else = custom. An absent field keeps the saved value. A
+  change marks the indexer pending. `hub project import` passes no SQL: new rows get the defaults. `stream` must end with
   `:deposits:<slug>` (the only keys the project's Dragonfly user can read).
 
 ## Background work
@@ -166,4 +174,6 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
 - `POST /api/apply` → `{restarted, failed: [{component, error}]}`; a container that is not running is
   reported in `failed` (it picks the change up when it starts) and stays pending.
 - `ChainTest.watched` = rows of the indexer's `sql`, `wallets` = rows of `walletsSql` (both counted in
-  the project's Postgres). `ProjectStats.recorder.lastAt` = the last successful read of `hub:deposits`.
+  the project's Postgres). `service` = rows of `serviceSql` (null when off or failed) and `serviceError`
+  = its error, or a warning about rows without an address or with another type; it never sets `ok` or
+  `error`. The count references `type` and `address`, so a query without either column fails here. `ProjectStats.recorder.lastAt` = the last successful read of `hub:deposits`.
