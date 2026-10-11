@@ -3,6 +3,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_TRUSTED_PROXIES, parseCidrList } from './net.ts';
+import type { ChainId } from '../shared/types.ts';
 
 export type Config = {
   masterKey: Buffer; // 32 bytes
@@ -26,7 +27,41 @@ export type Config = {
   /** CIDRs whose X-Forwarded-For is believed (panel client IP and the edge's trusted_proxies). */
   trustedProxies: string[];
   version: string;
+  /** HUB_PUBLIC_HOST (e.g. hub.example.com): the public connect snippet; null = no public snippet. */
+  publicHost: string | null;
+  /** HUB_PRIVATE_ADDR (default 10.0.5.1): the address payments services reach the published ports on. */
+  privateAddr: string;
+  /** HUB_DRAGONFLY_URL: the shared Dragonfly as `default` (ACL admin, deposit recorder, dragonfly import). */
+  dragonflyUrl: string;
+  /** HUB_DEPOSITS_STREAM (default hub:deposits): the stream the recorder consumes. */
+  depositsStream: string;
+  /** Host ports the indexers are published on (<NAME>_INDEXER_PUBLISH_PORT, as in compose). */
+  publishPorts: Record<ChainId, number>;
+  /** DRAGONFLY_PUBLISH_PORT (default 21640). */
+  dragonflyPublishPort: number;
+  /** HUB_PANEL_UPSTREAM (default panel:8080): the edge's public catch-all upstream. */
+  panelUpstream: string;
 };
+
+/** Published host ports per chain: env name and default (docs/PLAN.md, "v2 contract"). */
+export const PUBLISH_PORTS: Record<ChainId, { env: string; port: number }> = {
+  tron: { env: 'TRON_INDEXER_PUBLISH_PORT', port: 20040 },
+  solana: { env: 'SOL_INDEXER_PUBLISH_PORT', port: 21041 },
+  ton: { env: 'TON_INDEXER_PUBLISH_PORT', port: 21042 },
+  ethereum: { env: 'ETHEREUM_INDEXER_PUBLISH_PORT', port: 21043 },
+  bsc: { env: 'BSC_INDEXER_PUBLISH_PORT', port: 21044 },
+  polygon: { env: 'POLYGON_INDEXER_PUBLISH_PORT', port: 21045 },
+  base: { env: 'BASE_INDEXER_PUBLISH_PORT', port: 21046 },
+  arbitrum: { env: 'ARBITRUM_INDEXER_PUBLISH_PORT', port: 21047 },
+  optimism: { env: 'OPTIMISM_INDEXER_PUBLISH_PORT', port: 21048 },
+};
+
+export function dragonflyUrlFromEnv(env: NodeJS.ProcessEnv): string {
+  const explicit = env.HUB_DRAGONFLY_URL?.trim();
+  if (explicit) return explicit;
+  const pw = env.HUB_DRAGONFLY_PASSWORD?.trim();
+  return pw ? `redis://default:${encodeURIComponent(pw)}@dragonfly:6379` : 'redis://dragonfly:6379';
+}
 
 export class ConfigError extends Error {}
 
@@ -97,5 +132,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, version = '0.0.
       }
     })(),
     version,
+    publicHost: host(env.HUB_PUBLIC_HOST)?.replace(/^https?:\/\//, '').replace(/\/+$/, '') || null,
+    privateAddr: env.HUB_PRIVATE_ADDR?.trim() || '10.0.5.1',
+    dragonflyUrl: dragonflyUrlFromEnv(env),
+    depositsStream: env.HUB_DEPOSITS_STREAM?.trim() || 'hub:deposits',
+    publishPorts: Object.fromEntries(Object.entries(PUBLISH_PORTS).map(([c, p]) => [c, int(env, p.env, p.port)])) as Record<ChainId, number>,
+    dragonflyPublishPort: int(env, 'DRAGONFLY_PUBLISH_PORT', 21640),
+    panelUpstream: env.HUB_PANEL_UPSTREAM?.trim() || 'panel:8080',
   };
 }

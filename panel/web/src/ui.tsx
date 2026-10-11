@@ -398,3 +398,56 @@ export function Bar(props: { frac: number | null; tone?: Tone }) {
     </div>
   );
 }
+
+// ---------- modal ----------
+
+/** Centered dialog. `persistent`: backdrop clicks and Escape do not close it (for show-once secrets). */
+export function Modal(props: { open: boolean; title: string; onClose: () => void; children: JSX.Element; footer?: JSX.Element; persistent?: boolean; wide?: boolean }) {
+  const onKey = (e: KeyboardEvent) => {
+    if (props.open && !props.persistent && e.key === 'Escape') props.onClose();
+  };
+  onMount(() => document.addEventListener('keydown', onKey));
+  onCleanup(() => document.removeEventListener('keydown', onKey));
+  return (
+    <Show when={props.open}>
+      <Portal>
+        <div class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 sm:items-center" onClick={(e) => !props.persistent && e.target === e.currentTarget && props.onClose()}>
+          <div class="card flex max-h-[92vh] w-full flex-col shadow-xl" classList={{ 'max-w-md': !props.wide, 'max-w-xl': props.wide }} role="dialog" aria-modal="true">
+            <header class="flex items-center gap-2 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+              <h2 class="mr-auto text-base font-semibold">{props.title}</h2>
+              <Show when={!props.persistent}>
+                <button class="btn btn-ghost btn-sm" onClick={props.onClose} aria-label={t('close')}>
+                  ✕
+                </button>
+              </Show>
+            </header>
+            <div class="space-y-3 overflow-y-auto px-4 py-3 text-sm">{props.children}</div>
+            <Show when={props.footer}>
+              <footer class="flex flex-wrap justify-end gap-2 border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">{props.footer}</footer>
+            </Show>
+          </div>
+        </div>
+      </Portal>
+    </Show>
+  );
+}
+
+/** Amber "copy it now" note. */
+export function OnceNote(props: { children: JSX.Element }) {
+  return <div class="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">{props.children}</div>;
+}
+
+/** A secret value with a copy button (selectable, wraps). */
+export function SecretValue(props: { label?: string; value: string }) {
+  return (
+    <div>
+      <Show when={props.label}>
+        <span class="label">{props.label}</span>
+      </Show>
+      <div class="flex items-start gap-2">
+        <code class="mono flex-1 rounded bg-zinc-100 px-2 py-1.5 text-[13px] break-all select-all dark:bg-zinc-950">{props.value}</code>
+        <CopyButton text={props.value} />
+      </div>
+    </div>
+  );
+}

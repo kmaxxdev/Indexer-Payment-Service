@@ -196,14 +196,14 @@ test('client IP with configured trusted proxies, rightmost untrusted hop', () =>
   assert.equal(clientIp('10.0.0.2', '1.1.1.1, 2.2.2.2, 10.0.0.7', trusted), '2.2.2.2');
   assert.equal(clientIp('172.18.0.2', '1.1.1.1', trusted), '172.18.0.2'); // peer not trusted: header ignored
   const cfg: any = buildCaddyConfig([], new Map(), { adminListen: 'x', trustedProxies: ['10.0.0.0/8'] });
-  assert.deepEqual(cfg.apps.http.servers.edge.trusted_proxies.ranges, ['10.0.0.0/8']);
+  assert.deepEqual(cfg.apps.http.servers.public.trusted_proxies.ranges, ['10.0.0.0/8']);
 });
 
 test('HUB_TRUSTED_PROXIES drives the panel and the pushed edge config', async () => {
   const p = await setup({ HUB_TRUSTED_PROXIES: '10.1.0.0/16' });
   assert.deepEqual(p.cfg.trustedProxies, ['10.1.0.0/16']);
   await p.edge.apply();
-  assert.deepEqual((p.pushed.at(-1) as any).apps.http.servers.edge.trusted_proxies.ranges, ['10.1.0.0/16']);
+  assert.deepEqual((p.pushed.at(-1) as any).apps.http.servers.public.trusted_proxies.ranges, ['10.1.0.0/16']);
   assert.throws(() => makePanel({ HUB_TRUSTED_PROXIES: 'nope' }));
 });
 

@@ -28,8 +28,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
-use subtle::ConstantTimeEq;
 
+pub mod auth;
 pub mod config;
 pub mod deposit;
 pub mod emit;
@@ -125,6 +125,8 @@ pub struct App {
     pub tenants: Vec<Arc<Tenant>>,
     /// Index into `tenants` used by `/watch` when no `?name=` is supplied.
     pub default_tenant_idx: usize,
+    /// `tenants[i]`'s project token hash (`TENANT_<id>_TOKEN_SHA256`), same order.
+    pub token_hashes: Vec<Option<auth::TokenHash>>,
     pub head: AtomicU64,
     pub last_block: AtomicU64,
     /// The block the follower resumed from at boot. A tenant whose DB was down at boot is
@@ -295,6 +297,7 @@ pub async fn run() -> anyhow::Result<()> {
         .unwrap_or(0);
 
     let port = cfg.port;
+    let token_hashes = cfg.tenants.iter().map(|t| t.token_sha256).collect();
     let app = Arc::new(App {
         cfg,
         redis,
@@ -302,6 +305,7 @@ pub async fn run() -> anyhow::Result<()> {
         matcher,
         tenants,
         default_tenant_idx,
+        token_hashes,
         head: AtomicU64::new(0),
         last_block: AtomicU64::new(0),
         boot_cursor: AtomicU64::new(0),
@@ -466,7 +470,10 @@ async fn reload_and_backfill(app: &Arc<App>) -> (usize, usize) {
 
 /// 200 while the follower is following and keeping up; 503 (with the reason) when it is not
 /// running, has never seen the head, or the head / cursor went stale (`INDEXER_HEALTH_STALE_SECS`).
-async fn health(State(app): State<Arc<App>>) -> Response {
+async fn health(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(deny) = open_guard(&app, &headers) {
+        return deny;
+    }
     let l = app.liveness();
     match health_verdict(&l, now_ms(), app.cfg.confirmations, app.cfg.health_stale.as_millis() as u64) {
         Ok(()) => reply(StatusCode::OK, json!({"status": "ok", "follower": phase_name(l.phase), "head_block": l.head, "last_block": l.last_block})),
@@ -477,7 +484,10 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     }
 }
 
-async fn status(State(app): State<Arc<App>>) -> Json<Value> {
+async fn status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(deny) = open_guard(&app, &headers) {
+        return deny;
+    }
     let l = app.liveness();
     let now = now_ms();
     let (head, last) = (l.head, l.last_block);
@@ -501,6 +511,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
             "id": t.id, "name": t.name, "stream": t.stream,
         })).collect::<Vec<_>>(),
     }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -628,10 +639,7 @@ async fn watch(
     Query(q): Query<TenantQuery>,
     Json(req): Json<WatchReq>,
 ) -> Response {
-    if let Some(deny) = admin_guard(&app, &headers, peer.ip()) {
-        return deny;
-    }
-    let idx = match resolve_tenant(&app, q.tenant()) {
+    let idx = match watch_target(&app, &headers, peer.ip(), q.tenant()) {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -675,10 +683,7 @@ async fn watch_bulk(
     Query(q): Query<TenantQuery>,
     Json(req): Json<BulkReq>,
 ) -> Response {
-    if let Some(deny) = admin_guard(&app, &headers, peer.ip()) {
-        return deny;
-    }
-    let idx = match resolve_tenant(&app, q.tenant()) {
+    let idx = match watch_target(&app, &headers, peer.ip(), q.tenant()) {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -707,10 +712,7 @@ async fn watch_count(
     headers: HeaderMap,
     Query(q): Query<TenantQuery>,
 ) -> Response {
-    if let Some(deny) = admin_guard(&app, &headers, peer.ip()) {
-        return deny;
-    }
-    let idx = match resolve_tenant(&app, q.tenant()) {
+    let idx = match watch_target(&app, &headers, peer.ip(), q.tenant()) {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -734,10 +736,7 @@ async fn unwatch(
     Query(q): Query<TenantQuery>,
     Path(address): Path<String>,
 ) -> Response {
-    if let Some(deny) = admin_guard(&app, &headers, peer.ip()) {
-        return deny;
-    }
-    let idx = match resolve_tenant(&app, q.tenant()) {
+    let idx = match watch_target(&app, &headers, peer.ip(), q.tenant()) {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -775,30 +774,49 @@ async fn reload(
     reply(StatusCode::OK, json!({"rows": rows, "new": new, "watched": app.matcher.len()}))
 }
 
-/// Constant-time string compare (a length mismatch returns early; the length is not secret).
-fn ct_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
-}
-
-/// May this caller use the registry API? With `INDEXER_ADMIN_TOKEN` set: only with a matching
-/// `X-Indexer-Token` (constant-time). Without one (the dev stack): loopback callers only.
-fn registry_allowed(token: Option<&str>, presented: Option<&str>, peer: IpAddr) -> bool {
-    match token {
-        Some(t) => ct_eq(presented.unwrap_or(""), t),
-        None => peer.to_canonical().is_loopback(),
+/// May this caller use `route`? See `auth.rs`: the admin token (or, without one, a loopback
+/// caller) has full access; a project token only its own tenant's watch routes. 401 without a valid
+/// token, 403 for a project token elsewhere.
+#[allow(clippy::result_large_err)]
+fn guard(app: &App, headers: &HeaderMap, peer: IpAddr, route: auth::Route) -> Result<auth::Access, Response> {
+    let presented = headers.get(auth::HEADER).and_then(|h| h.to_str().ok());
+    match auth::authorize(app.cfg.admin_token.as_deref(), &app.token_hashes, presented, peer, route) {
+        Ok(access) => Ok(access),
+        Err(auth::Deny::Forbidden) => Err(forbidden()),
+        Err(auth::Deny::Unauthorized) => {
+            if app.cfg.admin_token.is_none() {
+                tracing::warn!(%peer, "registry call refused: INDEXER_ADMIN_TOKEN is not set, so only loopback callers are allowed");
+            }
+            Err(reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})))
+        }
     }
 }
 
-/// Returns a 401 response when `registry_allowed` refuses the request; None (allowed) otherwise.
+fn forbidden() -> Response {
+    reply(StatusCode::FORBIDDEN, json!({"error": "forbidden: a project token may only use the /watch routes of its own tenant"}))
+}
+
+/// Admin-only routes (`/reload`): the response to return when refused.
 fn admin_guard(app: &App, headers: &HeaderMap, peer: IpAddr) -> Option<Response> {
-    let presented = headers.get("x-indexer-token").and_then(|h| h.to_str().ok());
-    if registry_allowed(app.cfg.admin_token.as_deref(), presented, peer) {
-        return None;
+    guard(app, headers, peer, auth::Route::Admin).err()
+}
+
+/// Unauthenticated routes (`/health`, `/status`): open as before, but a project token gets a 403.
+fn open_guard(app: &App, headers: &HeaderMap) -> Option<Response> {
+    guard(app, headers, IpAddr::from([0, 0, 0, 0]), auth::Route::Open).err()
+}
+
+/// The tenant a watch route acts on: a project token → its own tenant (403 if `?name=` names
+/// another); full access → `?name=` / the default tenant, as before.
+#[allow(clippy::result_large_err)]
+fn watch_target(app: &App, headers: &HeaderMap, peer: IpAddr, name: Option<&str>) -> Result<usize, Response> {
+    let access = guard(app, headers, peer, auth::Route::Watch)?;
+    let names: Vec<&str> = app.tenants.iter().map(|t| t.name.as_str()).collect();
+    match auth::scope(access, name, &names) {
+        Ok(Some(idx)) => Ok(idx),
+        Ok(None) => resolve_tenant(app, name),
+        Err(_) => Err(forbidden()),
     }
-    if app.cfg.admin_token.is_none() {
-        tracing::warn!(%peer, "registry call refused: INDEXER_ADMIN_TOKEN is not set, so only loopback callers are allowed");
-    }
-    Some(reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})))
 }
 
 fn reply(code: StatusCode, body: Value) -> Response {
@@ -903,6 +921,50 @@ mod tests {
         // a comes back with others: the earliest floor among them
         assert_eq!(backfill_from_for(&t, &[c, a]), follower::BackfillFrom::Since(500));
         assert!(t.rearmed.lock().unwrap().is_empty());
+    }
+
+    /// What a request gets: the tenant index (`None` = resolved as before by `?name=`), or 401/403.
+    fn route(uri: &str, token: Option<&str>, route: auth::Route) -> Result<Option<usize>, StatusCode> {
+        let hashes = [Some(auth::sha256("tok-meridian")), None, Some(auth::sha256("tok-zenith"))];
+        let names = ["meridian", "polaris", "zenith"];
+        let q: Query<TenantQuery> = Query::try_from_uri(&uri.parse().unwrap()).unwrap();
+        let lan: IpAddr = "172.18.0.9".parse().unwrap();
+        let deny = |d: auth::Deny| match d {
+            auth::Deny::Forbidden => StatusCode::FORBIDDEN,
+            auth::Deny::Unauthorized => StatusCode::UNAUTHORIZED,
+        };
+        let access = auth::authorize(Some("admin-tok"), &hashes, token, lan, route).map_err(deny)?;
+        auth::scope(access, q.tenant(), &names).map_err(deny)
+    }
+
+    #[test]
+    fn a_project_token_is_routed_to_its_own_tenant_only() {
+        use auth::Route::{Admin, Open, Watch};
+        let p = Some("tok-zenith");
+        // own tenant: implicit, ?name= and its ?tenant= alias (any case)
+        assert_eq!(route("/watch", p, Watch), Ok(Some(2)));
+        assert_eq!(route("/watch/count?name=zenith", p, Watch), Ok(Some(2)));
+        assert_eq!(route("/watch/bulk?tenant=ZENITH", p, Watch), Ok(Some(2)));
+        // another tenant (or an unknown one) → 403
+        assert_eq!(route("/watch?name=meridian", p, Watch), Err(StatusCode::FORBIDDEN));
+        assert_eq!(route("/watch?tenant=polaris", p, Watch), Err(StatusCode::FORBIDDEN));
+        assert_eq!(route("/watch?tenant=nobody", p, Watch), Err(StatusCode::FORBIDDEN));
+        // /status, /health, /reload → 403
+        assert_eq!(route("/status", p, Open), Err(StatusCode::FORBIDDEN));
+        assert_eq!(route("/reload", p, Admin), Err(StatusCode::FORBIDDEN));
+        // a tenant without a project token cannot be reached by guessing
+        assert_eq!(route("/watch?name=polaris", Some("tok-polaris"), Watch), Err(StatusCode::UNAUTHORIZED));
+        // the admin token: unchanged (any tenant through ?name= / ?tenant=, every route)
+        let a = Some("admin-tok");
+        assert_eq!(route("/watch?tenant=meridian", a, Watch), Ok(None));
+        assert_eq!(route("/reload", a, Admin), Ok(None));
+        assert_eq!(route("/status", None, Open), Ok(None));
+        assert_eq!(route("/watch", None, Watch), Err(StatusCode::UNAUTHORIZED));
+    }
+
+    /// The pre-project-token rule: what `guard` does when no tenant has a token.
+    fn registry_allowed(token: Option<&str>, presented: Option<&str>, peer: IpAddr) -> bool {
+        auth::authorize(token, &[None, None], presented, peer, auth::Route::Admin).is_ok()
     }
 
     #[test]

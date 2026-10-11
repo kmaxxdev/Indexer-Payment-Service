@@ -13,23 +13,29 @@ const base: Omit<EdgeRoute, 'id' | 'path_prefix' | 'upstream'> = {
 };
 
 function routesOf(cfg: any): any[] {
-  return cfg.apps.http.servers.edge.routes;
+  return cfg.apps.http.servers.public.routes;
 }
 
-test('server skeleton: admin socket, :8080, trusted proxies, no auto https, healthz first, 404 last', () => {
+test('server skeleton: admin socket, public :8080 + private :8081, trusted proxies, no auto https, healthz first, 404 last', () => {
   const cfg: any = buildCaddyConfig([], new Map(), { adminListen: 'unix//run/edge/admin.sock' });
   assert.equal(cfg.admin.listen, 'unix//run/edge/admin.sock');
-  const srv = cfg.apps.http.servers.edge;
-  assert.deepEqual(srv.listen, [':8080']);
-  assert.deepEqual(srv.automatic_https, { disable: true });
-  assert.equal(srv.trusted_proxies.source, 'static');
-  assert.ok(srv.trusted_proxies.ranges.includes('172.16.0.0/12'));
-  const r = routesOf(cfg);
-  assert.equal(r.length, 2);
-  assert.deepEqual(r[0].match, [{ path: ['/healthz'] }]);
-  assert.equal(r[0].handle[0].status_code, 200);
-  assert.equal(r[1].match, undefined);
-  assert.equal(r[1].handle[0].status_code, 404);
+  assert.deepEqual(Object.keys(cfg.apps.http.servers).sort(), ['private', 'public']);
+  for (const [name, listen] of [
+    ['public', ':8080'],
+    ['private', ':8081'],
+  ] as const) {
+    const srv = cfg.apps.http.servers[name];
+    assert.deepEqual(srv.listen, [listen]);
+    assert.deepEqual(srv.automatic_https, { disable: true });
+    assert.equal(srv.trusted_proxies.source, 'static');
+    assert.ok(srv.trusted_proxies.ranges.includes('172.16.0.0/12'));
+    const r = srv.routes;
+    assert.equal(r.length, 2);
+    assert.deepEqual(r[0].match, [{ path: ['/healthz'] }]);
+    assert.equal(r[0].handle[0].status_code, 200);
+    assert.equal(r[1].match, undefined);
+    assert.equal(r[1].handle[0].status_code, 404);
+  }
 });
 
 test('longest prefix first, disabled routes left out', () => {
@@ -45,9 +51,9 @@ test('longest prefix first, disabled routes left out', () => {
     r.map((x: any) => [x.match?.[0]?.host?.[0] ?? '*', x.match?.[0]?.path?.[0] ?? '(all)']),
     [
       ['node.example.com', '/walletsolidity/*'],
-      ['*', '/walletsolidity/*'],
       ['node.example.com', '/wallet/*'],
       ['node.example.com', '(all)'],
+      ['*', '/walletsolidity/*'], // host-less user routes go after the (here: no) system routes
     ],
   );
   for (const x of r) assert.equal(x.terminal, true);

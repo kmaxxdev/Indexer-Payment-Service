@@ -87,6 +87,9 @@ pub struct Receipt {
     /// spending of a watched address with it).
     pub gas_used: Option<u64>,
     pub effective_gas_price: Option<U256>,
+    /// The OP-stack chains (Base, Optimism) charge the sender an L1 data fee on top of the gas:
+    /// the receipt's `l1Fee` (absent elsewhere; Arbitrum counts its L1 cost in `gasUsed`).
+    pub l1_fee: Option<U256>,
 }
 
 /// A decoded token Transfer.
@@ -245,6 +248,10 @@ pub fn decode_receipt(v: &Value) -> anyhow::Result<Receipt> {
         Some(g) => Some(evm::parse_u256_quantity(g).ok_or_else(|| anyhow!("receipt: bad effectiveGasPrice {g}"))?),
         None => None,
     };
+    let l1_fee = match v.get("l1Fee").and_then(Value::as_str) {
+        Some(g) => Some(evm::parse_u256_quantity(g).ok_or_else(|| anyhow!("receipt: bad l1Fee {g}"))?),
+        None => None,
+    };
     Ok(Receipt {
         success,
         block_number: quantity(v, "blockNumber")?,
@@ -252,6 +259,7 @@ pub fn decode_receipt(v: &Value) -> anyhow::Result<Receipt> {
         tx_hash: hash(v, "transactionHash")?,
         gas_used,
         effective_gas_price,
+        l1_fee,
     })
 }
 
@@ -439,6 +447,10 @@ mod tests {
         let r = decode_receipt(&json!({"status": "0x1", "blockNumber": "0x10", "blockHash": h(3), "transactionHash": h(4), "gasUsed": "0x5208", "effectiveGasPrice": "0x3b9aca00"})).unwrap();
         assert_eq!(r.gas_used, Some(21_000));
         assert_eq!(evm::u256_to_dec(&r.effective_gas_price.unwrap()), "1000000000");
+        assert_eq!(r.l1_fee, None);
+        let r = decode_receipt(&json!({"status": "0x1", "blockNumber": "0x10", "blockHash": h(3), "transactionHash": h(4), "gasUsed": "0x5208", "effectiveGasPrice": "0x1", "l1Fee": "0x2a"})).unwrap();
+        assert_eq!(evm::u256_to_dec(&r.l1_fee.unwrap()), "42");
+        assert!(decode_receipt(&json!({"status": "0x1", "blockNumber": "0x10", "blockHash": h(3), "transactionHash": h(4), "l1Fee": "nope"})).is_err());
         assert!(decode_receipt(&json!({"root": h(1), "blockNumber": "0x10", "blockHash": h(3), "transactionHash": h(4)})).is_err());
     }
 }

@@ -1,4 +1,5 @@
-// Config precedence: container (compose) env < active mode template < manual overrides.
+// Config precedence: container (compose) env < active mode template < tenants (generated from the
+// projects) < manual overrides.
 // Pure functions here; the stored state lives in state.ts.
 
 import { LIST_KEYS, publicRpcFor, type ComponentDef } from './components.ts';
@@ -57,17 +58,23 @@ export function renderModeEnv(comp: Pick<ComponentDef, 'id'>, mode: ModeDef, fie
   return out;
 }
 
-export type EffectiveEntry = { value: string | null; source: 'compose' | 'mode' | 'override' };
+export type EffectiveEntry = { value: string | null; source: EnvRow['source'] };
 
-/** compose < mode < overrides; '' in mode/overrides means unset (value null). */
+/** compose < mode < tenants < overrides; '' in mode/tenants/overrides means unset (value null). */
 export function effectiveEnv(
   compose: Record<string, string>,
   modeEnv: Record<string, string>,
   overrides: Record<string, string>,
+  tenants: Record<string, string> = {},
 ): Map<string, EffectiveEntry> {
   const m = new Map<string, EffectiveEntry>();
   for (const [k, v] of Object.entries(compose)) m.set(k, { value: v, source: 'compose' });
   for (const [k, v] of Object.entries(modeEnv)) m.set(k, { value: v === '' ? null : v, source: 'mode' });
+  for (const [k, v] of Object.entries(tenants)) {
+    // an unset of a key nobody set is no information: leave it out of the table
+    if (v === '' && !m.has(k)) continue;
+    m.set(k, { value: v === '' ? null : v, source: 'tenants' });
+  }
   for (const [k, v] of Object.entries(overrides)) m.set(k, { value: v === '' ? null : v, source: 'override' });
   return m;
 }
@@ -78,11 +85,18 @@ export function effectiveValue(eff: Map<string, EffectiveEntry>, key: string): s
 }
 
 /**
- * The /internal/env body: mode + override keys only (never the compose env), sorted, and the
- * HUB_DISABLED flag when the component has a state row (disabled: true/false; null = no row).
+ * The /internal/env body: mode + tenants + override keys only (never the compose env), sorted, and
+ * the HUB_DISABLED flag when the component has a state row (disabled: true/false; null = no row).
  */
-export function wrapperBody(id: string, mode: string | null, modeEnv: Record<string, string>, overrides: Record<string, string>, disabled: boolean | null): string {
-  const merged: Record<string, string> = { ...modeEnv, ...overrides };
+export function wrapperBody(
+  id: string,
+  mode: string | null,
+  modeEnv: Record<string, string>,
+  overrides: Record<string, string>,
+  disabled: boolean | null,
+  tenants: Record<string, string> = {},
+): string {
+  const merged: Record<string, string> = { ...modeEnv, ...tenants, ...overrides };
   delete merged.HUB_DISABLED;
   const lines = [`# indexer-hub overlay for ${id}${mode ? ` (mode ${mode})` : ''}`];
   for (const key of Object.keys(merged).sort()) {
@@ -97,15 +111,26 @@ export function wrapperBody(id: string, mode: string | null, modeEnv: Record<str
   return lines.join('\n') + '\n';
 }
 
-/** The env table of the detail view: known keys, container keys, mode keys, override keys. */
+/**
+ * The env table of the detail view: known keys, container keys, mode keys, generated tenant keys
+ * (only those with a value or shadowing a container key), override keys.
+ */
 export function envRows(
   comp: Pick<ComponentDef, 'env'>,
   compose: Record<string, string>,
   modeEnv: Record<string, string>,
   overrides: Record<string, string>,
+  tenants: Record<string, string> = {},
+  tenantNotes: Record<string, string> = {},
 ): EnvRow[] {
-  const eff = effectiveEnv(compose, modeEnv, overrides);
-  const keys = new Set([...Object.keys(comp.env), ...Object.keys(compose), ...Object.keys(modeEnv), ...Object.keys(overrides)]);
+  const eff = effectiveEnv(compose, modeEnv, overrides, tenants);
+  const keys = new Set([
+    ...Object.keys(comp.env),
+    ...Object.keys(compose),
+    ...Object.keys(modeEnv),
+    ...Object.keys(tenants).filter((k) => eff.get(k)?.source === 'tenants'),
+    ...Object.keys(overrides),
+  ]);
   const rows: EnvRow[] = [];
   for (const key of keys) {
     const secret = isSecretKey(key);
@@ -117,7 +142,7 @@ export function envRows(
       effective: maskIf(secret, e?.value ?? null),
       secret,
       source: e?.source ?? 'compose',
-      description: comp.env[key] ?? null,
+      description: comp.env[key] ?? tenantNotes[key] ?? null,
     });
   }
   const known = (k: string) => (k in comp.env ? 0 : 1);

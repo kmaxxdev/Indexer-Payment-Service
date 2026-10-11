@@ -3,6 +3,7 @@ import { createSignal, For, type JSX, Match, onMount, Show, Switch } from 'solid
 import { api, ApiError, onUnauthorized } from './api';
 import { lang, setLang, t, type Key } from './i18n';
 import { setTheme, theme } from './theme';
+import { ApplyBar } from './apply';
 import { ConfirmHost, errMsg, ErrorNote, Spinner, ToastHost } from './ui';
 
 const [me, setMe] = createSignal<string | null>(null);
@@ -28,6 +29,7 @@ export function App(props: RouteSectionProps) {
 }
 
 const NAV: { href: string; key: Key; end?: boolean }[] = [
+  { href: '/projects', key: 'nav_projects' },
   { href: '/', key: 'nav_overview', end: true },
   { href: '/node/tron', key: 'nav_tron' },
   { href: '/routes', key: 'nav_routes' },
@@ -130,6 +132,9 @@ export function Shell(props: RouteSectionProps): JSX.Element {
         <nav class="no-scrollbar flex gap-0.5 overflow-x-auto border-t border-zinc-200 px-2 py-1 md:hidden dark:border-zinc-800">
           <NavLinks />
         </nav>
+        <Show when={me()}>
+          <ApplyBar />
+        </Show>
       </header>
       <main class="mx-auto max-w-7xl px-3 py-4">
         <Switch>

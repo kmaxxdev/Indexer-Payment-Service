@@ -7,8 +7,12 @@ The indexer-hub control panel: one Node 24 process (Hono + `node:sqlite`) that
 - polls container state, health, stats, disk, and the components' own status endpoints;
 - starts / stops / restarts / execs into the containers of **its own compose project only**
   (Docker socket), and only for the ids in `src/server/components.ts`;
-- builds the edge (Caddy) config from the routes and pushes it over `/run/edge/admin.sock`;
-- ships the `hub` CLI for users (there is no sign-up or password change in the UI).
+- builds the edge (Caddy) config (two servers: public :8080 with the panel as catch-all, private
+  :8081) from the routes plus generated system routes and pushes it over `/run/edge/admin.sock`;
+- keeps the **projects** (tenants): generates every indexer's `TENANT_*` keys, one Dragonfly ACL
+  user per project, read-only queries against each project's Postgres (wallets, stats, test);
+- records every deposit from `hub:deposits` into SQLite (group `hub-recorder`);
+- ships the `hub` CLI for users, projects and the Dragonfly key import (no sign-up in the UI).
 
 The contract is `docs/PLAN.md`; the API shapes are `src/shared/types.ts`.
 
@@ -49,6 +53,14 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
 | `HUB_NODE_HOST`, `HUB_HOOKS_HOST` | | default routes seeded on the first boot |
 | `NODE_TOKEN`, `HUB_TOKEN_<NAME>` | | env tokens (read-only in the UI; ids `env:NODE_TOKEN`, `env:HUB_TOKEN_<NAME>`) |
 | `HUB_TRUSTED_PROXIES` | RFC 1918 + loopback + ULA | comma CIDRs whose `X-Forwarded-For` is believed, by the panel (client IP) and by the edge (`trusted_proxies`) |
+| `HUB_DRAGONFLY_URL` | `redis://default:<HUB_DRAGONFLY_PASSWORD>@dragonfly:6379` | the shared Dragonfly as `default`: ACL users, recorder, `hub dragonfly import` target |
+| `HUB_DRAGONFLY_PASSWORD` | | used for the default `HUB_DRAGONFLY_URL` (URL-encoded) |
+| `HUB_DEPOSITS_STREAM` | `hub:deposits` | the stream the recorder consumes |
+| `HUB_PUBLIC_HOST` | | e.g. `hub.example.com`: the public connect snippet (`https://<host>/v1/<chain>`) |
+| `HUB_PRIVATE_ADDR` | `10.0.5.1` | the address in the private connect snippet |
+| `<NAME>_INDEXER_PUBLISH_PORT` | tron 20040, others 21041-21048 | host ports in the private snippet (`TRON_`, `SOL_`, `TON_`, `ETHEREUM_`, `BSC_`, `POLYGON_`, `BASE_`, `ARBITRUM_`, `OPTIMISM_`) |
+| `DRAGONFLY_PUBLISH_PORT` | 21640 | Dragonfly host port in the private snippet |
+| `HUB_PANEL_UPSTREAM` | `panel:8080` | the public edge server's catch-all |
 
 ## Security behaviour
 
@@ -77,6 +89,32 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
   addresses are refused (400 `upstream_not_allowed`); host and path prefix are unique case-insensitively.
 - **Audit** keeps 180 days and the newest 1000 `login.failed` rows (pruned at boot and daily).
 
+## Projects (docs/PLAN.md, "v2 contract")
+
+- **Overlay**: precedence compose < mode < tenants < overrides. An indexer gets `TENANT_IDS` and
+  `TENANT_<id>_NAME|DATABASE_URL|SQL|STREAM|TOKEN_SHA256` for every enabled chain of every enabled
+  project, and `unset` for every other `TENANT_<n>_*` (n 0..63) plus the crate's prefixed variants
+  (`SOL_`/`TON_`/`EVM_TENANT_*`, which would win). Manual overrides of these keys are refused
+  (400 `managed_key`); dropping a stale one is allowed, and stale ones are inert on an indexer.
+- **Pending apply**: a project change that alters an indexer's tenants layer is recorded per
+  component and project; it stays pending until the container starts again (docker `StartedAt`) or
+  `POST /api/apply` restarted it. Panel-only edits (name, wallets SQL) are not pending.
+- **Credentials**: the project token (`randomToken(32)`) is stored as sha256 + last 4; the Dragonfly
+  password is never stored. Both are returned once (create, rotate).
+- **Dragonfly ACL** (pinned by `test/dragonfly.int.test.ts` on v1.34.2):
+  `ACL SETUSER <slug> on|off resetpass >pw resetkeys ~*:deposits:<slug> resetchannels -@all +@stream
+  +xgroup +ping +hello +auth +info +quit`, then `ACL SAVE`. No `reset` (Dragonfly rejects it), no
+  `@connection` (contains ACL in Dragonfly), no `CLIENT` (CLIENT KILL/PAUSE of everyone; clients
+  ignore the NOPERM on CLIENT SETINFO), no `XINFO` (no key check in Dragonfly). Re-setting a rule
+  closes that user's connections: rotation and switching off do (on purpose), switching on and the
+  reconcile on every start do not touch a pinned user. Deleting a project while Dragonfly is down
+  leaves a tombstone the next start drops; `default` and unknown users are never touched.
+- **Postgres**: a pool per project chain (max 2), `statement_timeout` 5 s, `BEGIN READ ONLY`, the
+  extended protocol only (one statement); errors are returned as text without the URL or password.
+- **SQL input** (`sql`, `walletsSql`): folded to one line, trailing `;` dropped, must start with
+  SELECT/WITH and contain no `;`; `''` = the default (stored as null). `stream` must end with
+  `:deposits:<slug>` (the only keys the project's Dragonfly user can read).
+
 ## Background work
 
 | every | what |
@@ -86,6 +124,8 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
 | 5 min | `df -Pk /snapshot` in tron-node |
 | 30 min | `du -sk` of the data paths (tron-node database, Dragonfly `/data`); also after a prune finishes and on `POST /api/nodes/tron/measure` |
 | 6 h | java-tron releases from GitHub (cached in the DB; retried after 10 min on errors) |
+| always | deposit recorder: `XREADGROUP COUNT 500 BLOCK 5000` on `hub:deposits` → `INSERT OR IGNORE` → `XACK`; own pending entries re-read first after every (re)connect; backoff 1-30 s |
+| start | ACL reconcile (retried with backoff until Dragonfly answers) |
 
 ## API notes (beyond docs/PLAN.md)
 
@@ -106,7 +146,9 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
 - On/off: without a panel decision the compose `HUB_DISABLED` applies (registry default when the
   container cannot be inspected: the observer off, the rest on). Only `PUT …/enabled` makes the
   overlay carry `HUB_DISABLED`; saving a mode or overrides does not.
-- `GET /api/routes` → `{routes, upstreams, lastApply: {ok, at, error, dirty} | null, warnings}`; route
+- `GET /api/routes` → `{routes, system, upstreams, lastApply: {ok, at, error, dirty} | null, warnings}`
+  (`system`: the generated routes as read-only `Route` rows with ids `sys:…`, `updated_at` `''`; what
+  they strip is in `note`); route
   create/update/delete apply to the edge at once and return `apply: {ok, at, error}` (create/update also
   `warnings`: host-less routes that take requests away from a host route) next to the result;
   `POST /api/routes/apply` → `{ok, at, error}` (502 when Caddy refused or is unreachable).
@@ -116,3 +158,12 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
   `POST /api/users/:login/revoke` → `{ok, revoked}`.
 - `GET /api/audit` → `{entries: [{id, at, user, ip, action, target, detail}]}` (newest first; no secret values).
 - `GET /api/nodes/tron` → `TronNode` in `src/shared/types.ts`.
+- Projects: shapes in `src/shared/types.ts`. Error codes: `bad_slug`, `bad_name`, `exists` (409),
+  `unknown_chain`, `database_url_required`, `bad_database_url`, `bad_tenant_id`, `tenant_id_fixed`,
+  `tenant_id_taken` (409), `no_free_tenant_id` (409), `bad_sql`, `bad_stream`, `managed_key`,
+  `dragonfly_error` (502; a failed create stores nothing). `databaseUrl` sent back in its masked form
+  keeps the saved URL.
+- `POST /api/apply` → `{restarted, failed: [{component, error}]}`; a container that is not running is
+  reported in `failed` (it picks the change up when it starts) and stays pending.
+- `ChainTest.watched` = rows of the indexer's `sql`, `wallets` = rows of `walletsSql` (both counted in
+  the project's Postgres). `ProjectStats.recorder.lastAt` = the last successful read of `hub:deposits`.

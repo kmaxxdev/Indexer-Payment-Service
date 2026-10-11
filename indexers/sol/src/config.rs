@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use crate::auth::{self, TokenHash};
+
 /// Tenants are packed into a `u64` owner mask per address (as in tron-indexer).
 pub const MAX_TENANTS: usize = 64;
 
@@ -28,20 +30,69 @@ pub struct TenantCfg {
     pub database_url: String,
     pub sql: String,
     pub stream: String,
+    /// `TENANT_<id>_TOKEN_SHA256` (`SOL_` form wins): sha256 of the project token, which may call
+    /// this tenant's watch routes only (see `auth.rs`). None = no project token.
+    pub token_sha256: Option<TokenHash>,
+}
+
+/// `HUB_DEPOSITS_STREAM` (+ `HUB_DEPOSITS_MAXLEN`): every deposit written to a tenant stream is
+/// also XADDed, with the same fields, to `<stream> MAXLEN ~ <maxlen> *` in the same MULTI/EXEC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubCfg {
+    pub stream: String,
+    pub maxlen: u64,
+}
+
+pub const DEFAULT_HUB_MAXLEN: u64 = 1_000_000;
+
+/// `HUB_DEPOSITS_STREAM` unset or empty → None (off). `HUB_DEPOSITS_MAXLEN` defaults to 1 000 000;
+/// a value that is not a positive integer fails the config.
+pub fn parse_hub(env: Env) -> anyhow::Result<Option<HubCfg>> {
+    let val = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let Some(stream) = val("HUB_DEPOSITS_STREAM") else { return Ok(None) };
+    let maxlen = match val("HUB_DEPOSITS_MAXLEN") {
+        None => DEFAULT_HUB_MAXLEN,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| anyhow::anyhow!("HUB_DEPOSITS_MAXLEN=`{v}` must be a positive integer"))?,
+    };
+    Ok(Some(HubCfg { stream, maxlen }))
+}
+
+/// The hub stream must not be one of the tenant streams (it would get every deposit twice).
+pub fn check_hub(hub: Option<&HubCfg>, tenants: &[TenantCfg]) -> anyhow::Result<()> {
+    if let Some(h) = hub {
+        for t in tenants {
+            anyhow::ensure!(t.stream != h.stream, "HUB_DEPOSITS_STREAM `{}` is tenant `{}`'s stream (it must be its own)", h.stream, t.name);
+        }
+    }
+    Ok(())
+}
+
+/// The first non-empty of `keys` as a project token hash; fails (naming the key) on anything but
+/// 64 lowercase hex characters.
+fn token(env: Env, keys: &[&str]) -> anyhow::Result<Option<TokenHash>> {
+    match keys.iter().find_map(|k| env(k).filter(|v| !v.is_empty()).map(|v| (k, v))) {
+        None => Ok(None),
+        Some((k, v)) => auth::parse_token_sha256(k, &v).map(Some),
+    }
 }
 
 /// Keys that the repo's `.env` files share with the TRON indexer (`TENANT_IDS`, `TENANT_<n>_SQL`,
-/// `TENANT_<n>_STREAM` there carry a TRON query and a TRON stream). The Solana indexer does not
+/// `TENANT_<n>_STREAM` there carry a TRON query and a TRON stream; `TENANT_<n>_TOKEN_SHA256` the
+/// project token of TRON's tenant n, which need not be ours). The Solana indexer does not
 /// import them from any `.env` file — only from the real process environment (Docker, Coolify),
 /// where each service has its own. In a `.env` use `SOL_TENANT_IDS` / `SOL_TENANT_<n>_SQL` /
-/// `SOL_TENANT_<n>_STREAM`, which are never skipped.
+/// `SOL_TENANT_<n>_STREAM` / `SOL_TENANT_<n>_TOKEN_SHA256`, which are never skipped.
 pub fn tron_owned_key(key: &str) -> bool {
     if key == "TENANT_IDS" {
         return true;
     }
     let Some(rest) = key.strip_prefix("TENANT_") else { return false };
     let Some((id, field)) = rest.split_once('_') else { return false };
-    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && (field == "SQL" || field == "STREAM")
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && matches!(field, "SQL" | "STREAM" | "TOKEN_SHA256")
 }
 
 /// Load `.env` (dotenvy searches the parent directories too, so under `services/sol-indexer` this
@@ -119,6 +170,7 @@ pub fn parse_tenants(env: Env) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
             database_url,
             sql: sql.unwrap_or_else(|| DEFAULT_SQL.into()),
             stream: stream.unwrap_or_else(|| LEGACY_STREAM.into()),
+            token_sha256: token(env, &["SOL_TENANT_0_TOKEN_SHA256", "TENANT_0_TOKEN_SHA256"])?,
         };
         return Ok((vec![t], 0));
     };
@@ -139,7 +191,8 @@ pub fn parse_tenants(env: Env) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
         let database_url = sol(env, &key("DATABASE_URL")).ok_or_else(|| anyhow::anyhow!("TENANT_{id}_DATABASE_URL is required (TENANT_IDS lists {id})"))?;
         let sql = sol(env, &key("SQL")).unwrap_or_else(|| DEFAULT_SQL.into());
         let stream = sol(env, &key("STREAM")).unwrap_or_else(|| format!("solana:deposits:{name}"));
-        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream });
+        let token_sha256 = token(env, &[&format!("SOL_TENANT_{id}_TOKEN_SHA256"), &key("TOKEN_SHA256")])?;
+        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256 });
     }
 
     // id → default / ordering, name → /watch routing, stream → delivery: two tenants sharing any
@@ -151,6 +204,8 @@ pub fn parse_tenants(env: Env) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
             anyhow::ensure!(t.stream != o.stream, "tenants `{}` and `{}` resolve to the same stream `{}` (each tenant needs its own)", t.name, o.name, t.stream);
         }
     }
+    let named: Vec<(&str, Option<TokenHash>)> = tenants.iter().map(|t| (t.name.as_str(), t.token_sha256)).collect();
+    auth::check_unique_hashes(&named)?;
 
     let default_id = if ids.contains(&0) {
         0
@@ -167,8 +222,11 @@ fn env_ms(env: Env, keys: &[&str], default_ms: u64) -> Duration {
 
 pub struct Config {
     pub port: u16,
-    /// One token for the whole indexer (every tenant's registry calls).
+    /// One token for the whole indexer (every tenant's registry calls). Project tokens are per
+    /// tenant (`TenantCfg::token_sha256`).
     pub admin_token: Option<String>,
+    /// The hub deposit copy (`HUB_DEPOSITS_STREAM`); None = off.
+    pub hub: Option<HubCfg>,
     pub tenants: Vec<TenantCfg>,
     /// `/watch` etc. without `?name=` act on this tenant.
     pub default_tenant_id: u32,
@@ -208,9 +266,12 @@ impl Config {
         });
         let num = |keys: &[&str], default: usize| first(env, keys).and_then(|v| v.parse().ok()).unwrap_or(default);
         let (tenants, default_tenant_id) = parse_tenants(env)?;
+        let hub = parse_hub(env)?;
+        check_hub(hub.as_ref(), &tenants)?;
         Ok(Self {
             port: first(env, &["SOL_INDEXER_PORT"]).and_then(|v| v.parse().ok()).unwrap_or(21041),
             admin_token: first(env, &["SOL_INDEXER_ADMIN_TOKEN", "INDEXER_ADMIN_TOKEN"]),
+            hub,
             tenants,
             default_tenant_id,
             dragonfly_url: first(env, &["DRAGONFLY_URL"]).unwrap_or_else(|| "redis://127.0.0.1:21011".into()),
@@ -279,8 +340,8 @@ mod tests {
         assert_eq!(
             t,
             vec![
-                TenantCfg { id: 0, name: "zenith".into(), database_url: DB_A.into(), sql: DEFAULT_SQL.into(), stream: "solana:deposits:zenith".into() },
-                TenantCfg { id: 1, name: "other".into(), database_url: DB_B.into(), sql: "SELECT pubkey FROM wallets".into(), stream: "sol:other".into() },
+                TenantCfg { id: 0, name: "zenith".into(), database_url: DB_A.into(), sql: DEFAULT_SQL.into(), stream: "solana:deposits:zenith".into(), token_sha256: None },
+                TenantCfg { id: 1, name: "other".into(), database_url: DB_B.into(), sql: "SELECT pubkey FROM wallets".into(), stream: "sol:other".into(), token_sha256: None },
             ]
         );
     }
@@ -313,7 +374,7 @@ mod tests {
         // the current deployments: DATABASE_URL + TENANT_0_NAME + SOL_TENANT_0_STREAM
         let (t, def) = parse(&[("DATABASE_URL", DB_A), ("TENANT_0_NAME", "zenith"), ("SOL_TENANT_0_STREAM", "solana:deposits:zenith")]).unwrap();
         assert_eq!(def, 0);
-        assert_eq!(t, vec![TenantCfg { id: 0, name: "zenith".into(), database_url: DB_A.into(), sql: DEFAULT_SQL.into(), stream: "solana:deposits:zenith".into() }]);
+        assert_eq!(t, vec![TenantCfg { id: 0, name: "zenith".into(), database_url: DB_A.into(), sql: DEFAULT_SQL.into(), stream: "solana:deposits:zenith".into(), token_sha256: None }]);
         // bare DATABASE_URL: the historical defaults (stream NOT derived from the name)
         let (t, _) = parse(&[("DATABASE_URL", DB_A)]).unwrap();
         assert_eq!((t[0].name.as_str(), t[0].stream.as_str(), t[0].sql.as_str()), ("appzenith", "solana:deposits:appzenith", DEFAULT_SQL));
@@ -367,10 +428,10 @@ mod tests {
 
     #[test]
     fn the_root_env_keeps_its_tron_tenant_keys() {
-        for k in ["TENANT_IDS", "TENANT_0_SQL", "TENANT_0_STREAM", "TENANT_12_SQL"] {
+        for k in ["TENANT_IDS", "TENANT_0_SQL", "TENANT_0_STREAM", "TENANT_12_SQL", "TENANT_3_TOKEN_SHA256"] {
             assert!(tron_owned_key(k), "{k}");
         }
-        for k in ["TENANT_0_NAME", "TENANT_0_DATABASE_URL", "SOL_TENANT_IDS", "SOL_TENANT_0_SQL", "TENANT_X_SQL", "TENANT__SQL", "DATABASE_URL"] {
+        for k in ["TENANT_0_NAME", "TENANT_0_DATABASE_URL", "SOL_TENANT_IDS", "SOL_TENANT_0_SQL", "TENANT_X_SQL", "TENANT__SQL", "DATABASE_URL", "SOL_TENANT_3_TOKEN_SHA256"] {
             assert!(!tron_owned_key(k), "{k}");
         }
     }
@@ -383,6 +444,63 @@ mod tests {
         assert_eq!(c.tenants.len(), 1);
         assert_eq!(c.helius_rpc_url.as_deref(), Some("https://mainnet.helius-rpc.com/?api-key=k"));
         assert_eq!((c.port, c.backfill_max, c.helius_webhook_max), (21041, 500, 45));
+    }
+
+    // sha256("abc") and sha256("")
+    const H1: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const H2: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn project_token_hashes() {
+        let two = |extra: &[(&'static str, &'static str)]| {
+            let mut v = vec![("TENANT_IDS", "0,1"), ("TENANT_0_NAME", "a"), ("TENANT_0_DATABASE_URL", DB_A), ("TENANT_1_NAME", "b"), ("TENANT_1_DATABASE_URL", DB_B)];
+            v.extend_from_slice(extra);
+            parse(&v)
+        };
+        // valid, per tenant, optional
+        let (t, _) = two(&[("TENANT_1_TOKEN_SHA256", H1)]).unwrap();
+        assert_eq!((t[0].token_sha256, t[1].token_sha256), (None, Some(auth::sha256("abc"))));
+        // the SOL_ form wins over the generic one; an empty SOL_ value falls back to it
+        let (t, _) = two(&[("TENANT_0_TOKEN_SHA256", H1), ("SOL_TENANT_0_TOKEN_SHA256", H2)]).unwrap();
+        assert_eq!(t[0].token_sha256, Some(auth::sha256("")));
+        let (t, _) = two(&[("TENANT_0_TOKEN_SHA256", H1), ("SOL_TENANT_0_TOKEN_SHA256", "")]).unwrap();
+        assert_eq!(t[0].token_sha256, Some(auth::sha256("abc")));
+        // invalid hex fails the config, naming the key it came from
+        let e = format!("{:#}", two(&[("TENANT_1_TOKEN_SHA256", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")]).unwrap_err());
+        assert!(e.contains("TENANT_1_TOKEN_SHA256"), "{e}");
+        let e = format!("{:#}", two(&[("TENANT_1_TOKEN_SHA256", H1), ("SOL_TENANT_1_TOKEN_SHA256", "abc")]).unwrap_err());
+        assert!(e.contains("SOL_TENANT_1_TOKEN_SHA256"), "{e}");
+        // two tenants with one token
+        assert!(format!("{:#}", two(&[("TENANT_0_TOKEN_SHA256", H1), ("TENANT_1_TOKEN_SHA256", H1)]).unwrap_err()).contains("same TOKEN_SHA256"));
+        // the legacy single tenant takes TENANT_0_TOKEN_SHA256 (SOL_ first) too
+        let (t, _) = parse(&[("DATABASE_URL", DB_A), ("TENANT_0_TOKEN_SHA256", H1)]).unwrap();
+        assert_eq!(t[0].token_sha256, Some(auth::sha256("abc")));
+        let (t, _) = parse(&[("DATABASE_URL", DB_A), ("TENANT_0_TOKEN_SHA256", H1), ("SOL_TENANT_0_TOKEN_SHA256", H2)]).unwrap();
+        assert_eq!(t[0].token_sha256, Some(auth::sha256("")));
+        assert!(format!("{:#}", parse(&[("DATABASE_URL", DB_A), ("TENANT_0_TOKEN_SHA256", "x")]).unwrap_err()).contains("TENANT_0_TOKEN_SHA256"));
+    }
+
+    #[test]
+    fn the_hub_copy_is_off_unless_its_stream_is_set() {
+        let hub = |vars: &[(&str, &str)]| {
+            let m: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            parse_hub(&move |k: &str| m.get(k).cloned())
+        };
+        assert_eq!(hub(&[]).unwrap(), None);
+        assert_eq!(hub(&[("HUB_DEPOSITS_STREAM", ""), ("HUB_DEPOSITS_MAXLEN", "5")]).unwrap(), None);
+        assert_eq!(hub(&[("HUB_DEPOSITS_STREAM", "hub:deposits")]).unwrap(), Some(HubCfg { stream: "hub:deposits".into(), maxlen: 1_000_000 }));
+        assert_eq!(hub(&[("HUB_DEPOSITS_STREAM", "hub:deposits"), ("HUB_DEPOSITS_MAXLEN", "42")]).unwrap(), Some(HubCfg { stream: "hub:deposits".into(), maxlen: 42 }));
+        for bad in ["0", "-3", "many"] {
+            assert!(hub(&[("HUB_DEPOSITS_STREAM", "hub:deposits"), ("HUB_DEPOSITS_MAXLEN", bad)]).unwrap_err().to_string().contains("HUB_DEPOSITS_MAXLEN"));
+        }
+        // the full config: off by default, and never one of the tenant streams
+        let cfg = |vars: &[(&'static str, &'static str)]| {
+            let m: HashMap<&str, &str> = vars.iter().copied().collect();
+            Config::from(&move |k: &str| m.get(k).map(|v| v.to_string()))
+        };
+        assert_eq!(cfg(&[("DATABASE_URL", DB_A)]).unwrap().hub, None);
+        assert_eq!(cfg(&[("DATABASE_URL", DB_A), ("HUB_DEPOSITS_STREAM", "hub:deposits")]).unwrap().hub.unwrap().stream, "hub:deposits");
+        assert!(cfg(&[("DATABASE_URL", DB_A), ("HUB_DEPOSITS_STREAM", "solana:deposits:appzenith")]).is_err());
     }
 
     #[test]

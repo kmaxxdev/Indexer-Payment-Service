@@ -41,11 +41,23 @@ test('mode templates: fields, {public}, list cleanup, empty = unset', () => {
   const eth = getComponent('ethereum-indexer')!;
   const qn = eth.modes.find((m) => m.id === 'quicknode')!;
   assert.deepEqual(renderModeEnv(eth, qn, { url: 'https://x.quiknode.pro/k/' }), {
-    EVM_RPC_URLS: 'https://x.quiknode.pro/k/,https://ethereum-rpc.publicnode.com',
+    EVM_RPC_URLS: 'https://x.quiknode.pro/k/,https://ethereum-rpc.publicnode.com,https://eth.drpc.org',
   });
-  assert.deepEqual(renderModeEnv(eth, qn, {}), { EVM_RPC_URLS: 'https://ethereum-rpc.publicnode.com' });
+  assert.deepEqual(renderModeEnv(eth, qn, {}), { EVM_RPC_URLS: 'https://ethereum-rpc.publicnode.com,https://eth.drpc.org' });
   const bsc = getComponent('bsc-indexer')!;
-  assert.deepEqual(renderModeEnv(bsc, bsc.modes.find((m) => m.id === 'public')!, {}), { EVM_RPC_URLS: 'https://bsc-rpc.publicnode.com' });
+  assert.deepEqual(renderModeEnv(bsc, bsc.modes.find((m) => m.id === 'public')!, {}), { EVM_RPC_URLS: 'https://bsc-rpc.publicnode.com,https://bsc-dataseed.bnbchain.org' });
+  // the four v2 chains have their own public lists, the first one the indexer's default
+  for (const [id, first] of [
+    ['polygon-indexer', 'https://polygon-bor-rpc.publicnode.com'],
+    ['base-indexer', 'https://base-rpc.publicnode.com'],
+    ['arbitrum-indexer', 'https://arbitrum-one-rpc.publicnode.com'],
+    ['optimism-indexer', 'https://optimism-rpc.publicnode.com'],
+  ] as const) {
+    const c = getComponent(id)!;
+    const v = renderModeEnv(c, c.modes.find((m) => m.id === 'public')!, {}).EVM_RPC_URLS!;
+    assert.equal(v.split(',')[0], first);
+    assert.equal(v.split(',').length, 2);
+  }
   const tron = getComponent('tron-indexer')!;
   assert.deepEqual(renderModeEnv(tron, tron.modes.find((m) => m.id === 'own')!, {}), {
     TRON_HTTP_ENDPOINTS: 'http://tron-node:8090',

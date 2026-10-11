@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::auth::{self, TokenHash};
 use crate::tron::{self, Addr20};
 
 /// A TRC-20 token the indexer watches for Transfer events.
@@ -23,6 +24,58 @@ pub struct TenantCfg {
     pub database_url: String,
     pub sql: String,
     pub stream: String,
+    /// `TENANT_<id>_TOKEN_SHA256`: sha256 of the project token, which may call this tenant's watch
+    /// routes only (see `auth.rs`). None = no project token.
+    pub token_sha256: Option<TokenHash>,
+}
+
+/// `HUB_DEPOSITS_STREAM` (+ `HUB_DEPOSITS_MAXLEN`): every deposit written to a tenant stream is
+/// also XADDed, with the same fields, to `<stream> MAXLEN ~ <maxlen> *` in the same MULTI/EXEC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubCfg {
+    pub stream: String,
+    pub maxlen: u64,
+}
+
+pub const DEFAULT_HUB_MAXLEN: u64 = 1_000_000;
+
+/// `HUB_DEPOSITS_STREAM` unset or empty → None (off). `HUB_DEPOSITS_MAXLEN` defaults to 1 000 000;
+/// a value that is not a positive integer fails the config.
+pub fn parse_hub(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Option<HubCfg>> {
+    let val = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let Some(stream) = val("HUB_DEPOSITS_STREAM") else { return Ok(None) };
+    let maxlen = match val("HUB_DEPOSITS_MAXLEN") {
+        None => DEFAULT_HUB_MAXLEN,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| anyhow::anyhow!("HUB_DEPOSITS_MAXLEN=`{v}` must be a positive integer"))?,
+    };
+    Ok(Some(HubCfg { stream, maxlen }))
+}
+
+/// The hub stream must not be one of the tenant streams (it would get every deposit twice).
+pub fn check_hub(hub: Option<&HubCfg>, tenants: &[TenantCfg]) -> anyhow::Result<()> {
+    if let Some(h) = hub {
+        for t in tenants {
+            anyhow::ensure!(t.stream != h.stream, "HUB_DEPOSITS_STREAM `{}` is tenant `{}`'s stream (it must be its own)", h.stream, t.name);
+        }
+    }
+    Ok(())
+}
+
+/// `TENANT_<id>_TOKEN_SHA256` (empty = unset); fails on anything but 64 lowercase hex characters.
+pub fn parse_tenant_token(get: &dyn Fn(&str) -> Option<String>, id: u32) -> anyhow::Result<Option<TokenHash>> {
+    let key = format!("TENANT_{id}_TOKEN_SHA256");
+    match get(&key).filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => auth::parse_token_sha256(&key, &v).map(Some),
+    }
+}
+
+fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -42,8 +95,11 @@ pub struct Config {
     pub api_key: Option<String>,
     /// Shared secret for your own gated node (X-Node-Token header).
     pub node_token: Option<String>,
-    /// If set, the registry API requires it in an `X-Indexer-Token` header.
+    /// If set, the registry API requires it in an `X-Indexer-Token` header (full access; project
+    /// tokens are per tenant, `TenantCfg::token_sha256`).
     pub admin_token: Option<String>,
+    /// The hub deposit copy (`HUB_DEPOSITS_STREAM`); None = off.
+    pub hub: Option<HubCfg>,
     /// Blocks behind head treated as final (TRON solidification ≈ 19–20).
     pub confirmations: u64,
     pub poll_interval: Duration,
@@ -175,6 +231,7 @@ fn parse_tenants() -> anyhow::Result<(Vec<TenantCfg>, u32)> {
                 database_url: env_or("DATABASE_URL", DEFAULT_DATABASE_URL),
                 sql: env_opt("WATCHED_QUERY").unwrap_or_else(|| DEFAULT_WATCHED_QUERY.to_string()),
                 stream: env_or("TENANT_0_STREAM", "tron:deposits"),
+                token_sha256: parse_tenant_token(&process_env, 0)?,
             });
         }
         return Ok((tenants, 0));
@@ -196,7 +253,8 @@ fn parse_tenants() -> anyhow::Result<(Vec<TenantCfg>, u32)> {
             .unwrap_or_else(|| DEFAULT_WATCHED_QUERY.to_string());
         let stream = env_opt(&format!("TENANT_{id}_STREAM"))
             .unwrap_or_else(|| format!("tron:deposits:{name}"));
-        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream });
+        let token_sha256 = parse_tenant_token(&process_env, *id)?;
+        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256 });
     }
 
     // Reject duplicate ids, names, AND resolved streams — all three are identity keys
@@ -220,6 +278,8 @@ fn parse_tenants() -> anyhow::Result<(Vec<TenantCfg>, u32)> {
             );
         }
     }
+    let named: Vec<(&str, Option<TokenHash>)> = tenants.iter().map(|t| (t.name.as_str(), t.token_sha256)).collect();
+    auth::check_unique_hashes(&named)?;
 
     // `/watch` with no ?name= routes to tenant 0 (owner's rule). If there is no id 0,
     // fall back to the first listed tenant and warn — an explicit `?name=` still works.
@@ -255,6 +315,8 @@ impl Config {
 
         let tokens = parse_tokens(&network, env_opt("TRON_TOKENS"))?;
         let (tenants, default_tenant_id) = parse_tenants()?;
+        let hub = parse_hub(&process_env)?;
+        check_hub(hub.as_ref(), &tenants)?;
 
         Ok(Config {
             network,
@@ -263,6 +325,7 @@ impl Config {
             api_key: env_opt("TRON_API_KEY"),
             node_token: env_opt("TRON_NODE_TOKEN"),
             admin_token: env_opt("INDEXER_ADMIN_TOKEN"),
+            hub,
             confirmations: parse_env("TRON_CONFIRMATIONS", 20u64),
             poll_interval: Duration::from_millis(parse_env("TRON_POLL_INTERVAL_MS", 1500u64)),
             health_stale: Duration::from_secs(parse_env("INDEXER_HEALTH_STALE_SECS", 180u64).max(10)),
@@ -310,4 +373,49 @@ fn parse_tokens(network: &str, raw: Option<String>) -> anyhow::Result<Vec<TokenS
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k| m.get(k).cloned()
+    }
+
+    // sha256("abc")
+    const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn tenant_tokens_are_64_lowercase_hex_or_the_config_fails() {
+        assert_eq!(parse_tenant_token(&env(&[("TENANT_2_TOKEN_SHA256", HASH)]), 2).unwrap(), Some(auth::sha256("abc")));
+        // absent or empty → no project token
+        assert_eq!(parse_tenant_token(&env(&[("TENANT_2_TOKEN_SHA256", HASH)]), 1).unwrap(), None);
+        assert_eq!(parse_tenant_token(&env(&[("TENANT_1_TOKEN_SHA256", "")]), 1).unwrap(), None);
+        // invalid → error naming the key
+        for bad in [&HASH.to_uppercase(), &HASH[..62], "xyz", &format!("{HASH} ")] {
+            let e = parse_tenant_token(&env(&[("TENANT_1_TOKEN_SHA256", bad)]), 1).unwrap_err().to_string();
+            assert!(e.contains("TENANT_1_TOKEN_SHA256"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_hub_copy_is_off_unless_its_stream_is_set() {
+        assert_eq!(parse_hub(&env(&[])).unwrap(), None);
+        assert_eq!(parse_hub(&env(&[("HUB_DEPOSITS_STREAM", ""), ("HUB_DEPOSITS_MAXLEN", "5")])).unwrap(), None);
+        assert_eq!(parse_hub(&env(&[("HUB_DEPOSITS_STREAM", "hub:deposits")])).unwrap(), Some(HubCfg { stream: "hub:deposits".into(), maxlen: 1_000_000 }));
+        assert_eq!(
+            parse_hub(&env(&[("HUB_DEPOSITS_STREAM", "hub:deposits"), ("HUB_DEPOSITS_MAXLEN", "5000")])).unwrap(),
+            Some(HubCfg { stream: "hub:deposits".into(), maxlen: 5000 })
+        );
+        for bad in ["0", "-1", "lots"] {
+            assert!(parse_hub(&env(&[("HUB_DEPOSITS_STREAM", "hub:deposits"), ("HUB_DEPOSITS_MAXLEN", bad)])).unwrap_err().to_string().contains("HUB_DEPOSITS_MAXLEN"));
+        }
+        let t = TenantCfg { id: 0, name: "zenith".into(), database_url: String::new(), sql: String::new(), stream: "tron:deposits:zenith".into(), token_sha256: None };
+        let hub = |s: &str| HubCfg { stream: s.into(), maxlen: 1 };
+        assert!(check_hub(Some(&hub("hub:deposits")), std::slice::from_ref(&t)).is_ok());
+        assert!(check_hub(Some(&hub("tron:deposits:zenith")), &[t]).is_err());
+    }
 }

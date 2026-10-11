@@ -1,7 +1,7 @@
 // The panel's view of the stack: polls containers, statuses, stats and disk; builds the API shapes;
 // runs component actions. Everything Docker goes through Scope (own project + registry ids only).
 
-import { COMPONENTS, getComponent, type ComponentDef } from './components.ts';
+import { COMPONENTS, getComponent, isTenantKey, type ComponentDef } from './components.ts';
 import { containerIps, type ContainerInspect, type ContainerListItem, type Stats } from './docker.ts';
 import { normIp } from './net.ts';
 import { kvGet, kvSet, type DB } from './db.ts';
@@ -45,6 +45,12 @@ export const STATS_MS = 30_000;
 export const DISK_MS = 30 * 60_000;
 export const DF_MS = 5 * 60_000;
 
+/** The tenants layer of the overlay (projects.ts): null for a component without a chain. */
+export type TenantSource = {
+  tenantEnv(componentId: string): Record<string, string> | null;
+  tenantNotes(componentId: string): Record<string, string>;
+};
+
 const emptyLive = (): Live => ({ list: null, inspect: null, stats: null, health: null, status: null, statusError: null, statusAt: null, version: null });
 
 export class Hub {
@@ -66,6 +72,8 @@ export class Hub {
   private lastDfAt = 0;
   /** fetch used for component status calls (tests replace it). */
   fetchFn: typeof fetch = fetch;
+  /** Projects → TENANT_* keys of the indexers (set after construction; null = no tenants layer). */
+  tenants: TenantSource | null = null;
 
   constructor(opts: { db: DB; scope: Scope; state: StateStore; log: Logger; version: string }) {
     this.db = opts.db;
@@ -162,9 +170,7 @@ export class Hub {
     const at = new Date().toISOString();
     try {
       if (def.statusKind === 'indexer') {
-        const eff = this.effective(def.id);
-        const token = (def.adminTokenKeys ?? []).map((k) => eff.get(k)?.value).find((v) => v);
-        const r = await this.getJson(`${def.url}/status`, { headers: token ? { 'X-Indexer-Token': token } : {} });
+        const r = await this.indexerCall(def.id, '/status');
         if (!r.ok) throw new Error(`status: HTTP ${r.status}`);
         live.status = r.body;
         live.health = summarizeIndexer(r.body);
@@ -212,6 +218,22 @@ export class Hub {
       live.statusAt = at;
     }
     if (def.id === 'tron-node') await this.pollPruneFlags();
+  }
+
+  /** GET <indexer>/<path> with its admin token (effective env) as X-Indexer-Token. */
+  async indexerCall(id: string, pathAndQuery: string): Promise<{ ok: boolean; status: number; body: unknown }> {
+    const def = this.scope.def(id);
+    if (def.statusKind !== 'indexer' || !def.url) throw new HttpError(400, 'not_an_indexer', `${id} is not an indexer`);
+    const eff = this.effective(def.id);
+    const token = (def.adminTokenKeys ?? []).map((k) => eff.get(k)?.value).find((v) => v);
+    return this.getJson(`${def.url}${pathAndQuery}`, { headers: token ? { 'X-Indexer-Token': token } : {} });
+  }
+
+  /** When the component's container last started (docker inspect), null when unknown. */
+  startedAt(id: string): string | null {
+    const ins = this.l(id).inspect;
+    if (!ins?.State.StartedAt || ins.State.StartedAt.startsWith('0001-')) return null;
+    return ins.State.StartedAt;
   }
 
   private async pollPruneFlags(): Promise<void> {
@@ -308,10 +330,22 @@ export class Hub {
     return parseContainerEnv(this.l(id).inspect?.Config.Env);
   }
 
+  /** The generated TENANT_* layer ({} for a component without a chain or without projects wired). */
+  tenantEnv(id: string): Record<string, string> {
+    return this.tenants?.tenantEnv(id) ?? {};
+  }
+
+  /** Manual overrides; on an indexer, stale TENANT_* overrides (from before v2) are inert. */
+  overrides(def: ComponentDef): Record<string, string> {
+    const o = this.state.overrides(def.id);
+    if (def.chain) for (const k of Object.keys(o)) if (isTenantKey(k)) delete o[k];
+    return o;
+  }
+
   effective(id: string): Map<string, EffectiveEntry> {
     const def = this.scope.def(id);
     const s = this.state.get(id);
-    return effectiveEnv(this.composeEnv(id), this.state.modeEnv(def, s), this.state.overrides(id));
+    return effectiveEnv(this.composeEnv(id), this.state.modeEnv(def, s), this.overrides(def), this.tenantEnv(id));
   }
 
   /** Body of GET /internal/env/:id. */
@@ -319,7 +353,7 @@ export class Hub {
     const def = getComponent(id);
     if (!def) throw new HttpError(404, 'unknown_component', 'unknown component');
     const s = this.state.get(id);
-    return wrapperBody(id, s?.mode ?? null, this.state.modeEnv(def, s), this.state.overrides(id), s && s.enabled !== null ? !s.enabled : null);
+    return wrapperBody(id, s?.mode ?? null, this.state.modeEnv(def, s), this.overrides(def), s && s.enabled !== null ? !s.enabled : null, this.tenantEnv(id));
   }
 
   /** Fresh inspect for a detail view (env changes after a redeploy show at once). */
@@ -413,7 +447,7 @@ export class Hub {
       ...this.summary(def),
       modes: def.modes.map((m) => ({ id: m.id, label: m.label, ...(m.default ? { default: true } : {}), fields: m.fields, env: m.env })),
       modeFields,
-      env: envRows(def, this.composeEnv(id), this.state.modeEnv(def, s), this.state.overrides(id)),
+      env: envRows(def, this.composeEnv(id), this.state.modeEnv(def, s), this.overrides(def), this.tenantEnv(id), this.tenants?.tenantNotes(id) ?? {}),
       status: live.status,
       statusError: live.statusError,
       statusAt: live.statusAt,

@@ -1,11 +1,21 @@
 # evm-indexer
 
-Deposit indexer for Ethereum and BNB Smart Chain (Rust). One binary, one instance per chain:
-`EVM_CHAIN=ethereum` (port 21043, stream `ethereum:deposits:<tenant>`) and `EVM_CHAIN=bsc` (port
-21044, stream `bsc:deposits:<tenant>`). A copy of `services/tron-indexer` with the TRON specifics
-replaced: the multi-tenant matcher, the HTTP registry API and the stream message are the same, so
-payments (`internal/app/indexer.go`) and the api (`src/engine/indexer.client.ts`) talk to it exactly
-as to the TRON indexer. Detection only: it never holds keys, never credits.
+Deposit indexer for EVM chains (Rust). One binary, one instance per chain; `EVM_CHAIN` picks the
+port and the stream `<chain>:deposits:<tenant>`:
+
+| `EVM_CHAIN` | chain id | port | native | default tokens | native mode | poll | window | range |
+|---|---|---|---|---|---|---|---|---|
+| `ethereum` | 1 | 21043 | ETH | USDT | blocks | 12 s | 600 (2 h) | 50 |
+| `bsc` | 56 | 21044 | BNB | USDT (18 dec.) | balances | 3 s | 8 000 (1 h) | 100 |
+| `polygon` | 137 | 21045 | POL | USDT | balances | 4 s | 1 800 (1 h) | 100 |
+| `base` | 8453 | 21046 | ETH | USDT (bridged) | balances | 12 s | 1 800 (1 h) | 200 |
+| `arbitrum` | 42161 | 21047 | ETH | USDT | balances | 12 s | 14 400 (1 h) | 500 |
+| `optimism` | 10 | 21048 | ETH | USDT (bridged) | balances | 12 s | 1 800 (1 h) | 200 |
+
+A copy of `services/tron-indexer` with the TRON specifics replaced: the multi-tenant matcher, the
+HTTP registry API and the stream message are the same, so payments (`internal/app/indexer.go`) and
+the api (`src/engine/indexer.client.ts`) talk to it exactly as to the TRON indexer. Detection
+only: it never holds keys, never credits.
 
 ## How it works
 
@@ -25,8 +35,8 @@ as to the TRON indexer. Detection only: it never holds keys, never credits.
   - native in blocks mode (`EVM_NATIVE_MODE=blocks`, the Ethereum default):
     `eth_getBlockByNumber(n, true)` for every block, fetched `EVM_FETCH_CONCURRENCY` at a time and
     handled strictly in block order. A candidate is any transaction (any type) with a recipient and
-    a value above zero. In balances mode (the BSC default) the follower reads no block for native
-    (headers only where the logs' completeness proof or a token match needs one): see below.
+    a value above zero. In balances mode (every other chain's default) the follower reads no block
+    for native (headers only where the logs' completeness proof or a token match needs one): see below.
 - **Match.** Recipients are looked up in the in-memory watched set (all tenants, owner bitmask).
   A matched native transfer needs `eth_getTransactionReceipt` with status `0x1` (a reverted
   transaction moves nothing); token logs only exist for successful transactions. Zero-value
@@ -72,7 +82,7 @@ as to the TRON indexer. Detection only: it never holds keys, never credits.
   is skipped. Its first range must build on that block as the window has it, so a reorg while it
   was down is found and rewound.
 
-### Native deposits from balances (`EVM_NATIVE_MODE=balances`, the BSC default)
+### Native deposits from balances (`EVM_NATIVE_MODE=balances`, the default but on Ethereum)
 
 BSC makes a block every 0.45 s: reading each one for native BNB was ≈ 192 000 calls a day, the
 bulk of the bill. Balances mode reads the watched deposit addresses instead (`src/balances.rs`):
@@ -98,9 +108,9 @@ bulk of the bill. Balances mode reads the watched deposit addresses instead (`sr
   `log_index` -1, block, `block_ts_ms`), so payments dedups it the same way. Two deposits, a
   deposit and a sweep in one interval: every block where the balance moved is found and read.
   The address's own transactions in those blocks (a sweep, the fee of a USDT sweep) are
-  accounted from their receipts (value + gasUsed × effectiveGasPrice). A gas top-up from the gas
-  wallet is a top-level transfer and is emitted as before (payments ignores a deposit from our
-  own address).
+  accounted from their receipts (value + gasUsed × effectiveGasPrice, + `l1Fee` on Base and
+  Optimism). A gas top-up from the gas wallet is a top-level transfer and is emitted as before
+  (payments ignores a deposit from our own address).
 - **Internal transfers.** An increase that the block's top-level transactions do not explain
   (BNB sent by a contract) is **not emitted**: an ERROR line `BALANCE ALERT … credit by hand`
   with the address, the amount and the block, the minute line's `bal_alerts`, and `/status` →
@@ -135,6 +145,38 @@ bulk of the bill. Balances mode reads the watched deposit addresses instead (`sr
   the same address (deposit addresses only send sweeps of deposits already credited, later).
 - **Health.** `/health` turns 503 when no balance round succeeded for 5 × `EVM_BALANCE_SCAN_SECS`
   (at least 60 s). A BNB deposit is seen up to one interval after finality (blocks mode: one poll).
+
+### Polygon, Base, Arbitrum, Optimism
+
+- **Native mode: balances.** 43 200 blocks a day on Polygon, Base and Optimism and 345 600 on
+  Arbitrum make every-block reads the bill, as on BSC, and their blocks are large; balances cost
+  one `eth_call` per 10 000 addresses per round. It is also the more robust mode on a rollup: ETH
+  bridged from L1 usually reaches the address from a contract (an internal transfer), which
+  blocks mode never sees and balances mode raises as a `BALANCE ALERT`. It needs `eth_call` with a
+  state override (Bor, op-geth and Nitro have it) and recent state for the bisection; check an
+  endpoint with the live test before production. `EVM_NATIVE_MODE=blocks` switches back.
+- **Fees.** On Base and Optimism the sender also pays an L1 data fee: the receipt's `l1Fee` is
+  accounted with the gas. Arbitrum counts its L1 cost in `gasUsed`.
+- **Finality.** `finalized` stays the default everywhere. On the rollups it follows L1: an L2
+  block is final once the L1 block holding its batch is, ≈ 15–20 min behind the tip, and the head
+  jumps once per L1 epoch (6.4 min; ≈ 190 blocks on Base / Optimism, ≈ 1 500 on Arbitrum), hence
+  the 12 s poll and the 1 200 s `EVM_HEALTH_STALE_SECS` default, as on Ethereum. `EVM_FINALITY=N`
+  (latest − N) trades that for the sequencer's word: a block can then be reorged if the sequencer
+  fails before posting it (the reorg rewind covers it as on the other chains). Polygon's
+  `finalized` follows its milestones, seconds behind the tip.
+- **Tokens.** The defaults track USDT, as on Ethereum (addresses in Environment): on Polygon and
+  Arbitrum the Tether token now upgraded to USDT0 at the same address; on Base and Optimism the L1
+  USDT through the standard bridge, not issued by Tether (Optimism also has USDT0 at
+  `0x01bFF41798a0BcF287b996046Ca68b395DbC1071`, not tracked by default). USDC (Circle's native
+  one, not USDC.e) is in the contract table for every chain but BSC: add it with
+  `EVM_TOKENS=USDT:…:6,USDC:<address>:6`. Checked against Circle's list, the USDT0 deployments
+  and the explorers (2026-10-09).
+- **Log proof.** A block after the range's last returned log costs a header (see Ranges). USDT on
+  Base and Optimism does not move in every block, so a quiet range costs up to `EVM_MAX_RANGE`
+  headers; tracking USDC too, which moves in nearly every block, makes the tail short again.
+- **Public RPC.** Without `EVM_RPC_URLS` the instance uses publicnode, then the chain's own public
+  endpoint (polygon-rpc.com, mainnet.base.org, arb1.arbitrum.io, mainnet.optimism.io): rate
+  limited, for a dev box only.
 
 ### Recent window instead of rescans
 
@@ -225,31 +267,35 @@ longer `EVM_POLL_MS` (e.g. 15000) cuts them five-fold, at the price of USDT depo
 
 | variable | default | |
 |---|---|---|
-| `EVM_CHAIN` | — (required) | `ethereum` or `bsc`: the stream `network`, the default SQL, stream, port, tokens |
-| `EVM_RPC_URLS` | a public node | comma list, first preferred |
+| `EVM_CHAIN` | — (required) | `ethereum`, `bsc`, `polygon`, `base`, `arbitrum` or `optimism`: the stream `network`, the default SQL, stream, port, tokens (table at the top) |
+| `EVM_RPC_URLS` | public nodes | comma list, first preferred |
 | `EVM_RPS` | unset | request rate cap across endpoints |
-| `EVM_TOKENS` | ethereum `USDT:0xdAC17F958D2ee523a2206206994597C13D831ec7:6`, bsc `USDT:0x55d398326f99059fF775485246999027B3197955:18` | `SYMBOL:0xCONTRACT:DECIMALS` list; a known contract with other decimals refuses to start |
+| `EVM_TOKENS` | USDT: ethereum `USDT:0xdAC17F958D2ee523a2206206994597C13D831ec7:6`, bsc `USDT:0x55d398326f99059fF775485246999027B3197955:18`, polygon `USDT:0xc2132D05D31c914a87C6611C10748AEb04B58e8F:6`, base `USDT:0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2:6`, arbitrum `USDT:0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9:6`, optimism `USDT:0x94b008aA00579c1307B0EF2c499aD98a8ce58e58:6` | `SYMBOL:0xCONTRACT:DECIMALS` list; a known contract (USDT, USDC per chain) with another symbol or decimals refuses to start |
 | `EVM_FINALITY` | `finalized` | `finalized`, `safe` or N ≥ 1 (latest − N) |
-| `EVM_NATIVE` | `true` | index ETH / BNB transfers |
-| `EVM_NATIVE_MODE` | ethereum `blocks`, bsc `balances` | `blocks`: every block with its transactions; `balances`: the deposit addresses' balances each round, bisection where one changed |
+| `EVM_NATIVE` | `true` | index ETH / BNB / POL transfers |
+| `EVM_NATIVE_MODE` | ethereum `blocks`, every other chain `balances` | `blocks`: every block with its transactions; `balances`: the deposit addresses' balances each round, bisection where one changed |
 | `EVM_BALANCE_SCAN_SECS` | 30 | balances mode: one round per interval (1..=3600) |
 | `EVM_BALANCE_BATCH` | 10000 | balances mode: addresses per `eth_call` (1..=15000; ≈ 2 700 gas each under the node's 50M `eth_call` cap; a refused batch is halved) |
-| `EVM_POLL_MS` | 12000 / 3000 | |
-| `EVM_MAX_RANGE` | 50 / 100 | blocks per range (one `eth_getLogs`) |
+| `EVM_POLL_MS` | per chain (table at the top) | |
+| `EVM_MAX_RANGE` | per chain | blocks per range (one `eth_getLogs`) |
 | `EVM_FETCH_CONCURRENCY` | 8 | blocks fetched at once |
-| `EVM_RECENT_BLOCKS` | 600 / 8000 | back-fill window |
+| `EVM_RECENT_BLOCKS` | per chain | back-fill window |
 | `EVM_BOOT_REWIND` | = `EVM_RECENT_BLOCKS` | blocks read again before the saved cursor after a process restart; 0 disables |
 | `EVM_START_BLOCK` | the final head | first boot only (no saved cursor) |
-| `EVM_HEALTH_STALE_SECS` | 1200 (ethereum with a tag), else 180 | |
-| `EVM_INDEXER_PORT` | 21043 / 21044 | |
+| `EVM_HEALTH_STALE_SECS` | 1200 (ethereum, base, arbitrum, optimism with a tag), else 180 | |
+| `EVM_INDEXER_PORT` | 21043 … 21048 (table at the top) | |
 | `DRAGONFLY_URL` (`EVM_DRAGONFLY_URL` wins) | `redis://127.0.0.1:21011` | the indexer's own: cursor, balance baselines, streams |
-| `INDEXER_ADMIN_TOKEN` (`EVM_INDEXER_ADMIN_TOKEN` wins) | unset | registry guard; unset = loopback only |
+| `INDEXER_ADMIN_TOKEN` (`EVM_INDEXER_ADMIN_TOKEN` wins) | unset | registry guard, every route and tenant; unset = loopback only (and project tokens) |
 | `INDEXER_RELOAD_INTERVAL_MS` (`EVM_RELOAD_INTERVAL_MS` wins) | 3600000 | tenant SQL re-run, at most half the window span (bsc: 30 min), never below 5 min; 0 disables |
 | `TENANT_IDS`, `TENANT_<id>_NAME` / `_DATABASE_URL` / `_SQL` / `_STREAM` | — | as the TRON indexer; `EVM_TENANT_*` wins. SQL default `SELECT address FROM deposit_address WHERE network='<chain>' AND status='ACTIVE'`, stream default `<chain>:deposits:<name>`; a stream named after another network refuses to start |
+| `TENANT_<id>_TOKEN_SHA256` (`EVM_` form wins) | unset | sha256 of the project's token, 64 lower-case hex digits (anything else, or two tenants with one hash, refuses to start): that token may use the `/watch` routes of this tenant only (Registry API) |
+| `HUB_DEPOSITS_STREAM` (`EVM_` form wins) | unset = off | every deposit is also written there (e.g. `hub:deposits`), same fields, same MULTI/EXEC as the tenant's stream; may not be a tenant's stream |
+| `HUB_DEPOSITS_MAXLEN` (`EVM_` form wins) | 1000000 | `XADD … MAXLEN ~ n` on the hub stream (the tenant streams are never trimmed) |
 | `RUST_LOG` | `info,evm_indexer=debug` | |
 
 Locally `.env` and `../../.env` are loaded without overriding the process environment and without
-the TRON indexer's `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_STREAM` (use `EVM_TENANT_*` there).
+the TRON indexer's `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_STREAM` / `TENANT_<n>_TOKEN_SHA256`
+(use `EVM_TENANT_*` there).
 `.env.example` lists the block.
 
 ## Stream message
@@ -260,17 +306,31 @@ The tron-indexer fields: `tenant, network, asset, contract ("" for native, else 
 configured), confirmations (depth below the followed head + N; 0 at the head with a tag),
 block_ts_ms`. At-least-once: the consumer dedupes on (network, txid, log_index, to).
 
+With `HUB_DEPOSITS_STREAM` set, each message is written to the tenant's stream and to the hub
+stream (`XADD <hub> MAXLEN ~ <HUB_DEPOSITS_MAXLEN> *`, the same fields, `tenant` and `network`
+included) in one MULTI/EXEC. A failure of either fails the emit, which is retried as before, so a
+retry may write either copy twice: the consumers dedupe.
+
 ## Registry API
 
 `/health`, `/status`, `POST /watch`, `POST /watch/bulk`, `GET /watch/count`,
 `DELETE /watch/:address`, `POST /reload`, `?name=<tenant>` (alias `?tenant=`), `X-Indexer-Token`
-— the TRON indexer's shapes. Addresses parse in any letter case. `/status` adds `chain_id`,
-`saved_cursor` (above `last_block` right after a restart, while the boot rewind is read again),
-`paused`, `finality`, `native`, `native_mode`, `balances` (balances mode: `round_block`,
+— the TRON indexer's shapes. Addresses parse in any letter case.
+
+`X-Indexer-Token` is the admin token (`INDEXER_ADMIN_TOKEN`: every route, any tenant, unchanged)
+or a project token, one whose sha256 is a tenant's `TENANT_<id>_TOKEN_SHA256`. A project token may
+use `POST /watch`, `POST /watch/bulk`, `GET /watch/count` and `DELETE /watch/:address` only, and
+they act on its own tenant: `?name=` / `?tenant=` may name it (any case) or be left out; naming
+any other tenant is 403, as is every other route (`/status`, `/health`, `/reload`) with that
+token. The hash is compared in constant time against every tenant's, without an early exit. A
+wrong token is 401 as before; `/health` and `/status` without a token stay open.
+
+`/status` adds `chain_id`, `saved_cursor` (above `last_block` right after a restart, while the boot
+rewind is read again), `paused`, `finality`, `native`, `native_mode`, `balances` (balances mode: `round_block`,
 `last_ok_age_secs`, `tracked`, `nonzero`, `held`, `batch`, the last round's `changed` / `deposits`
 / `deferred` / `failed` and duration, `alerts_total`, `alerts`), `window` (with `span_secs` once
 full), `boot_rewind`, `reload_every_secs`, `rpc` (endpoint hosts and their state), `rpc_calls`,
-and `loaded` per tenant.
+and `loaded` per tenant, `hub_stream` (null when off).
 
 ## Tests
 
@@ -278,9 +338,10 @@ and `loaded` per tenant.
 bloom against go-ethereum's vectors), decoding (Transfer logs, native transactions of every type,
 value 0 skipped, receipts, `logsBloom` required), config (finality, chain defaults, token table,
 fail-closed tenants, the reload capped by the window span and floored at 5 min,
-`EVM_BOOT_REWIND`), the window (forgetting orphaned blocks and remembering their transfers, its
-span only from stamped ends), range splitting, the read backoff, the health verdict, the
-supervisor; `tests/mock_rpc.rs` runs follower steps against a mock JSON-RPC node into a fake
+`EVM_BOOT_REWIND`, every chain preset, USDC per chain, the token hashes, the hub stream), the
+caller classification (admin, project token, loopback), the window (forgetting orphaned blocks
+and remembering their transfers, its span only from stamped ends), range splitting, the read
+backoff, the health verdict, the supervisor; `tests/mock_rpc.rs` runs follower steps against a mock JSON-RPC node into a fake
 emitter (one step end to end, a `/watch` back-fill with a reverted receipt, emit retry without
 re-reading, splitting, a short `eth_getLogs` answer completed by block hash, a bloom false
 positive, a tail that cannot be proved (backoff), the reorg rewind and a back-fill in flight
@@ -288,8 +349,9 @@ during it, a transfer the reorg brings back under another log index (its log lin
 a node on another fork, the boot rewind, the in-process restart (at the head, in the middle of the
 boot rewind, across a reorg), tokens-only mode, the tenant-load hold (at boot, and after a restart
 with the boot rewind still in the window), failover and return, the chain-id refusal, the registry
-API); `tests/balances_rpc.rs` runs balance rounds against the mock node (which answers
-`eth_getBalance` and the state-override `eth_call` from its blocks, with gas fees, internal
+API and its project tokens: own tenant ok, another tenant / `/status` / `/health` / `/reload` 403,
+the admin token unchanged); `tests/balances_rpc.rs` runs balance rounds against the mock node
+(which answers `eth_getBalance` and the state-override `eth_call` from its blocks, with gas fees, internal
 transfers and a pruned-state mode): a deposit found by bisection and emitted once, not again after
 a restart (nor after one longer than the window), two deposits and a sweep in one interval, an
 internal transfer (alert, nothing emitted), the block-by-block fallback without state and the
@@ -297,9 +359,12 @@ alert past its bound, failover to an endpoint that has the state, a node without
 look-back of a newly watched address, a failed emit holding the baseline, a refused batch halved,
 a node that ignores the override, the follower reading no full block, `/health`; the unit tests
 run the reader's bytecode in a minimal EVM and cover bisection, the accounting of a block and the
-baseline codec. `tests/db.rs` uses `appzenith_evm_ix_test` and Redis db 13 (skipped when
-unreachable), including a reload whose query fails after its first batch and the baseline store
-(12 000 entries through one MULTI). `tests/live_rpc.rs` reads publicnode / bsc-dataseed and is
+baseline codec, and the OP-stack `l1Fee`. `tests/db.rs` uses `appzenith_evm_ix_test` and Redis db
+13 (`EVM_TEST_REDIS_URL` points it at another server, e.g. a throwaway
+`docker.dragonflydb.io/dragonflydb/dragonfly`; skipped when unreachable), including a reload
+whose query fails after its first batch, the baseline store (12 000 entries through one MULTI)
+and the hub copy (same fields, MAXLEN, a failed hub write fails the emit). `tests/live_rpc.rs`
+reads publicnode / bsc-dataseed and is
 `#[ignore]`d (it also checks the bloom codec against a real header and the block-hash
 `eth_getLogs`, and on BSC the balance reader for ~100 real addresses against `eth_getBalance`, a
 10 000-address batch and how far back the node keeps state):

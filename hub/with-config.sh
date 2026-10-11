@@ -7,7 +7,9 @@
 #   with-config.sh <command> [args...]
 #
 # Env: HUB_COMPONENT (required to ask the panel), HUB_PANEL_URL (default http://panel:8081),
-# HUB_INTERNAL_TOKEN.
+# HUB_INTERNAL_TOKEN, HUB_REQUIRE_PANEL (1 = never start without the panel's answer: the indexers,
+# whose tenants exist only in the panel; started on the compose env alone they would move their
+# cursors with no tenants and skip deposits).
 set -u
 
 HUB_PANEL_URL="${HUB_PANEL_URL:-http://panel:8081}"
@@ -74,6 +76,12 @@ while :; do
   if [ "${HUB_DISABLED:-}" = 1 ]; then
     [ "$said_off" = 1 ] || hlog "$HUB_COMPONENT is off by default and the panel does not answer; waiting (re-checking every 30 s)"
     said_off=1
+    sleep 30
+    continue
+  fi
+  if [ "${HUB_REQUIRE_PANEL:-}" = 1 ]; then
+    [ "$said_off" = 2 ] || hlog "$HUB_COMPONENT needs the panel (its tenants live there) and $HUB_PANEL_URL does not answer; waiting (re-checking every 30 s)"
+    said_off=2
     sleep 30
     continue
   fi

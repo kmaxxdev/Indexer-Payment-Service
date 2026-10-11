@@ -3,7 +3,7 @@
 import { isIP } from 'node:net';
 import { cidrSet, normIp, validCidr } from './net.ts';
 import { randomBytes } from 'node:crypto';
-import { upstreamChoices } from './components.ts';
+import { CHAINS, upstreamChoices } from './components.ts';
 import type { Config } from './config.ts';
 import { decrypt, encrypt, randomToken } from './crypto.ts';
 import { audit, kvGet, kvSet, now, type DB } from './db.ts';
@@ -277,10 +277,75 @@ export class EdgeService {
     return made.length;
   }
 
+  // ── system routes (generated, never stored) ──
+  /** Tokens the /tron-node/* system routes accept: env NODE_TOKEN and panel tokens named node-*. */
+  nodeTokenIds(): string[] {
+    return this.tokens()
+      .filter((t) => (t.source === 'env' && t.id === this.envTokenId('NODE_TOKEN')) || (t.source === 'panel' && t.name.startsWith('node-')))
+      .map((t) => t.id);
+  }
+
+  /** docs/PLAN.md "Edge v2": /v1/<chain>/watch*, /hooks/{sol,ton}/*, /tron-node/{walletsolidity,wallet}/* (any host, both servers). */
+  systemEdgeRoutes(): EdgeRoute[] {
+    const base = { host: '', strip_prefix: true, auth: 'none' as const, auth_header: 'X-Hub-Token', token_ids: [] as string[], allow_ips: [] as string[], enabled: true };
+    const nodeAuth = { auth: 'token' as const, auth_header: 'X-Node-Token', token_ids: this.nodeTokenIds() };
+    return [
+      ...CHAINS.map((c) => ({ ...base, id: `sys:v1-${c.chain}`, path_prefix: `/v1/${c.chain}/watch`, strip_path: `/v1/${c.chain}`, upstream: `${c.component}:${c.port}` })),
+      { ...base, id: 'sys:hooks-sol', path_prefix: '/hooks/sol/', strip_path: '/hooks', upstream: 'sol-indexer:21041' },
+      { ...base, id: 'sys:hooks-ton', path_prefix: '/hooks/ton/', strip_path: '/hooks', upstream: 'ton-indexer:21042' },
+      { ...base, ...nodeAuth, id: 'sys:tron-node-walletsolidity', path_prefix: '/tron-node/walletsolidity/', strip_path: '/tron-node', upstream: 'tron-node:8091' },
+      { ...base, ...nodeAuth, id: 'sys:tron-node-wallet', path_prefix: '/tron-node/wallet/', strip_path: '/tron-node', upstream: 'tron-node:8090' },
+    ];
+  }
+
+  /** The system routes as read-only Route rows for the UI (`strip_prefix` strips what `note` says). */
+  systemRoutes(): Route[] {
+    const notes: Record<string, string> = {
+      'sys:hooks-sol': 'Helius webhooks → /sol/helius[/n] (strips /hooks; the indexer checks its secret)',
+      'sys:hooks-ton': 'TonAPI webhooks → /ton/tonapi/<secret> (strips /hooks)',
+      'sys:tron-node-walletsolidity': 'X-Node-Token: NODE_TOKEN env + panel tokens named node-* (strips /tron-node)',
+      'sys:tron-node-wallet': 'X-Node-Token: NODE_TOKEN env + panel tokens named node-* (strips /tron-node)',
+    };
+    const rows: Route[] = this.systemEdgeRoutes().map((r) => ({
+      id: r.id,
+      host: r.host,
+      path_prefix: r.path_prefix,
+      strip_prefix: r.strip_prefix,
+      upstream: r.upstream,
+      auth: r.auth,
+      auth_header: r.auth_header,
+      token_ids: r.token_ids,
+      allow_ips: r.allow_ips,
+      enabled: r.enabled,
+      note: notes[r.id] ?? `project or admin token checked by the indexer (strips ${r.strip_path})`,
+      updated_at: '',
+    }));
+    rows.push({
+      id: 'sys:panel',
+      host: '',
+      path_prefix: '/',
+      strip_prefix: false,
+      upstream: this.cfg.panelUpstream,
+      auth: 'none',
+      auth_header: 'X-Hub-Token',
+      token_ids: [],
+      allow_ips: [],
+      enabled: true,
+      note: 'public server only, last: the panel UI and /api',
+      updated_at: '',
+    });
+    return rows;
+  }
+
   // ── apply ──
   buildConfig(): Record<string, unknown> {
     const routes: EdgeRoute[] = this.routes();
-    return buildCaddyConfig(routes, this.tokenValues(), { adminListen: this.cfg.edgeAdminListen, trustedProxies: this.cfg.trustedProxies });
+    return buildCaddyConfig(routes, this.tokenValues(), {
+      adminListen: this.cfg.edgeAdminListen,
+      trustedProxies: this.cfg.trustedProxies,
+      system: this.systemEdgeRoutes(),
+      panelUpstream: this.cfg.panelUpstream,
+    });
   }
 
   /** Host-less routes that take requests away from a host route (longer prefix wins in Caddy). */
@@ -293,6 +358,21 @@ export class EdgeService {
         const hp = hr.path_prefix.toLowerCase();
         if (fp.length > hp.length && (hp === '/' || fp.startsWith(hp)))
           out.push(`route ${free.id} (any host, ${free.path_prefix}) takes ${hr.host}${free.path_prefix}… away from route ${hr.id} (${hr.host}${hr.path_prefix})`);
+      }
+    }
+    // host-bound user routes come before the system routes, host-less ones after them
+    const sys = this.systemEdgeRoutes();
+    for (const r of on) {
+      const rp = r.path_prefix.toLowerCase();
+      if (r.host) {
+        if (rp === '/') out.push(`route ${r.id} (${r.host}/) takes every system route (/v1/…, /hooks/…, /tron-node/…) away on ${r.host}`);
+        else
+          for (const s of sys)
+            if (s.path_prefix.startsWith(rp) || rp.startsWith(s.path_prefix))
+              out.push(`route ${r.id} (${r.host}${r.path_prefix}) takes ${r.host}${s.path_prefix}… away from the system route ${s.id}`);
+        if (rp === '/' && this.cfg.publicHost && r.host === this.cfg.publicHost) out.push(`route ${r.id} (${r.host}/) hides the panel on ${r.host}`);
+      } else if (rp === '/') {
+        out.push(`route ${r.id} (any host, /) hides the panel on the public server`);
       }
     }
     return out;

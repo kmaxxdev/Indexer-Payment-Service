@@ -8,6 +8,10 @@ import { Users } from './auth.ts';
 import { appRoot, ConfigError, loadConfig } from './config.ts';
 import { checkMasterKey, openDb, pruneAudit } from './db.ts';
 import { DockerClient } from './docker.ts';
+import { Dragonfly } from './dragonfly.ts';
+import { ProjectDb } from './projectdb.ts';
+import { ProjectService } from './projects.ts';
+import { Recorder, RedisDepositSource } from './recorder.ts';
 import { Hub } from './hub.ts';
 import { consoleLogger as log } from './log.ts';
 import { EdgeService } from './routes.ts';
@@ -58,6 +62,13 @@ async function main(): Promise<void> {
   const scope = new Scope(new DockerClient(cfg.dockerSocket), cfg.project, log);
   await scope.detectProject();
   const hub = new Hub({ db, scope, state, log, version: cfg.version });
+  const dragonfly = new Dragonfly(cfg.dragonflyUrl, log);
+  const projects = new ProjectService({ db, masterKey: cfg.masterKey, log, acl: dragonfly });
+  const projectDb = new ProjectDb(log);
+  projects.lastStart = (id) => hub.startedAt(id);
+  projects.pools = projectDb;
+  hub.tenants = projects;
+  const recorder = new Recorder(db, new RedisDepositSource(cfg.dragonflyUrl, cfg.depositsStream, log), log, [cfg.dragonflyUrl]);
   const edge = new EdgeService(db, cfg, log);
   const seeded = edge.seedDefaults();
   if (seeded) log.info(`edge: seeded ${seeded} default route(s)`);
@@ -66,19 +77,24 @@ async function main(): Promise<void> {
   const internal = serve({ fetch: createInternalApp({ cfg, hub, log }).fetch, port: cfg.internalPort, hostname: cfg.host }, (i) =>
     log.info(`internal API on :${i.port}`),
   );
-  const pub = serve({ fetch: createApp({ cfg, db, hub, edge, users, log }).fetch, port: cfg.port, hostname: cfg.host }, (i) =>
+  const pub = serve({ fetch: createApp({ cfg, db, hub, edge, users, log, projects, projectDb, recorder }).fetch, port: cfg.port, hostname: cfg.host }, (i) =>
     log.info(`panel ${cfg.version} on :${i.port} (web ${cfg.webDir})`),
   );
 
   let stopped = false;
   hub.start();
   void edge.pushOnStart(() => stopped);
+  void projects.reconcileOnStart(() => stopped);
+  recorder.start();
 
   const shutdown = (sig: string) => {
     if (stopped) return;
     stopped = true;
     log.info(`${sig}: shutting down`);
     hub.stop();
+    void recorder.stop();
+    dragonfly.close();
+    void projectDb.closeAll();
     pub.close();
     internal.close();
     setTimeout(() => {

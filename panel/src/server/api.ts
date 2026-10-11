@@ -17,7 +17,11 @@ import { HttpError } from './errors.ts';
 import type { Hub } from './hub.ts';
 import type { Logger } from './log.ts';
 import type { EdgeService } from './routes.ts';
-import { getComponent, upstreamChoices } from './components.ts';
+import { CHAINS, chainInfo, getComponent, isChainId, upstreamChoices } from './components.ts';
+import { buildConnectInfo, type ProjectService } from './projects.ts';
+import type { ProjectDb } from './projectdb.ts';
+import { depositCounts, depositPage, type RecorderStatus } from './recorder.ts';
+import type { ChainStats, ProjectsApplyResult, ProjectStats, RoutesList, WalletPage } from '../shared/types.ts';
 
 export type Deps = {
   cfg: Config;
@@ -26,6 +30,9 @@ export type Deps = {
   edge: EdgeService;
   users: Users;
   log: Logger;
+  projects: ProjectService;
+  projectDb: ProjectDb;
+  recorder: { status(): RecorderStatus };
   limits?: LoginLimits;
 };
 
@@ -179,6 +186,19 @@ export function createApp(d: Deps): Hono<Env> {
       log(c, action, target, { ...detail, failed: (e as Error).message.slice(0, 200) });
       throw e;
     }
+  };
+
+  /** Like `audited`, with the detail built from the result (never pass values that are secrets). */
+  const auditedResult = async <T>(c: Context<Env>, action: string, target: string | null, fn: () => Promise<T>, detail: (r: T) => Record<string, unknown>): Promise<T> => {
+    let r: T;
+    try {
+      r = await fn();
+    } catch (e) {
+      log(c, action, target, { failed: (e as Error).message.slice(0, 200) });
+      throw e;
+    }
+    log(c, action, target, detail(r));
+    return r;
   };
 
   // ── session ──
@@ -359,7 +379,17 @@ export function createApp(d: Deps): Hono<Env> {
     return r;
   };
 
-  api.get('/routes', (c) => c.json({ routes: d.edge.routes(), upstreams: upstreamChoices(), lastApply: d.edge.lastApply(), warnings: d.edge.warnings() }));
+  api.get('/routes', (c) => {
+    const la = d.edge.lastApply();
+    const list: RoutesList = {
+      routes: d.edge.routes(),
+      system: d.edge.systemRoutes(),
+      upstreams: upstreamChoices(),
+      lastApply: la ? { ok: la.ok, at: la.at, error: la.error, dirty: la.dirty } : null,
+      warnings: d.edge.warnings(),
+    };
+    return c.json(list);
+  });
 
   api.post('/routes', async (c) => {
     const r = d.edge.createRoute(await body(c));
@@ -399,6 +429,184 @@ export function createApp(d: Deps): Hono<Env> {
     d.edge.deleteToken(id);
     log(c, 'token.delete', id);
     return c.json({ ok: true });
+  });
+
+  // ── projects (tenants) ──
+  const slugOf = (c: Context<Env>) => c.req.param('slug') ?? '';
+  const intQuery = (c: Context<Env>, k: string, def: number, min: number, max: number): number => {
+    const raw = c.req.query(k);
+    if (raw === undefined || raw === '') return def;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min) throw new HttpError(400, 'bad_request', `${k} must be an integer ≥ ${min}`);
+    return Math.min(n, max);
+  };
+  const isoQuery = (c: Context<Env>, k: string): string | null => {
+    const raw = c.req.query(k);
+    if (!raw) return null;
+    const t = Date.parse(raw);
+    if (!Number.isFinite(t)) throw new HttpError(400, 'bad_request', `${k} must be an ISO date`);
+    return new Date(t).toISOString();
+  };
+  const chainQuery = (c: Context<Env>, required: boolean) => {
+    const v = c.req.query('chain');
+    if (!v) {
+      if (required) throw new HttpError(400, 'bad_request', 'chain is required');
+      return null;
+    }
+    if (!isChainId(v)) throw new HttpError(400, 'unknown_chain', `unknown chain ${JSON.stringify(v)}`);
+    return v;
+  };
+
+  api.get('/projects', (c) => c.json(d.projects.list()));
+
+  api.post('/projects', async (c) => {
+    const b = await body(c);
+    const target = typeof b.slug === 'string' ? b.slug.slice(0, 40) : null;
+    const r = await auditedResult(c, 'project.create', target, () => d.projects.create(b.slug, b.name, c.get('user').login), (x) => ({ name: x.project.name }));
+    return c.json(r);
+  });
+
+  api.get('/projects/:slug', (c) => c.json(d.projects.detail(slugOf(c))));
+
+  api.put('/projects/:slug', async (c) => {
+    const slug = slugOf(c);
+    const b = await body(c);
+    await auditedResult(
+      c,
+      'project.update',
+      slug,
+      () => d.projects.update(slug, b, c.get('user').login),
+      (r) => ({ changed: r.changed, pending: r.components, ...(r.dragonfly ? { dragonfly: r.dragonfly } : {}) }),
+    );
+    return c.json(d.projects.detail(slug));
+  });
+
+  api.delete('/projects/:slug', async (c) => {
+    const slug = slugOf(c);
+    await auditedResult(c, 'project.delete', slug, () => d.projects.remove(slug), (r) => ({ pending: r.components, dragonfly: r.dragonfly }));
+    return c.json({ ok: true });
+  });
+
+  api.put('/projects/:slug/chains/:chain', async (c) => {
+    const slug = slugOf(c);
+    const chain = c.req.param('chain');
+    const b = await body(c);
+    await auditedResult(c, 'project.chain', `${slug}/${chain}`, async () => d.projects.setChain(slug, chain, b), (r) => ({ changed: r.changed, pending: r.components }));
+    return c.json(d.projects.detail(slug));
+  });
+
+  api.post('/projects/:slug/chains/:chain/test', async (c) => {
+    const cfg = d.projects.chainConfig(slugOf(c), c.req.param('chain'));
+    return c.json(await d.projectDb.test(cfg.projectId, cfg.chain, cfg.url, cfg.sql, cfg.walletsSql));
+  });
+
+  api.post('/projects/:slug/rotate', async (c) => {
+    const slug = slugOf(c);
+    const b = await body(c);
+    const what = b.what === 'token' || b.what === 'dragonfly' ? b.what : null;
+    if (!what) throw new HttpError(400, 'bad_request', "what must be 'token' or 'dragonfly'");
+    const r = await auditedResult(c, 'project.rotate', slug, () => d.projects.rotate(slug, what), (x) => ({ what, pending: x.components }));
+    return c.json({ value: r.value });
+  });
+
+  api.get('/projects/:slug/connect', (c) => c.json(buildConnectInfo(d.projects.detail(slugOf(c)), d.cfg)));
+
+  api.get('/projects/:slug/wallets', async (c) => {
+    const chain = chainQuery(c, true)!;
+    const q = (c.req.query('q') ?? '').trim().slice(0, 200) || null;
+    const since = isoQuery(c, 'since');
+    const limit = intQuery(c, 'limit', 50, 1, 200);
+    const offset = intQuery(c, 'offset', 0, 0, 10_000_000);
+    const cfg = d.projects.chainConfig(slugOf(c), chain);
+    const page: WalletPage = { chain, total: null, items: [], error: null };
+    if (!cfg.url) return c.json({ ...page, error: 'no database URL is set for this chain' });
+    try {
+      const r = await d.projectDb.wallets(cfg.projectId, chain, cfg.url, cfg.walletsSql, { q, since, limit, offset });
+      return c.json({ ...page, total: r.total, items: r.items });
+    } catch (e) {
+      return c.json({ ...page, error: (e as Error).message });
+    }
+  });
+
+  api.get('/projects/:slug/deposits', (c) => {
+    const slug = slugOf(c);
+    d.projects.detail(slug); // 404 for an unknown project
+    const chain = chainQuery(c, false);
+    const since = isoQuery(c, 'since');
+    const before = c.req.query('before') ? intQuery(c, 'before', 0, 1, Number.MAX_SAFE_INTEGER) : null;
+    const limit = intQuery(c, 'limit', 50, 1, 200);
+    return c.json(depositPage(d.db, slug, { chain, since, before, limit }));
+  });
+
+  api.get('/projects/:slug/stats', async (c) => {
+    const slug = slugOf(c);
+    const p = d.projects.detail(slug);
+    const chains = await Promise.all(
+      p.chains.map(async ({ chain, enabled }): Promise<ChainStats> => {
+        const cfg = d.projects.chainConfig(slug, chain);
+        const dep = depositCounts(d.db, slug, chain);
+        const errors: string[] = [];
+        let wallets: number | null = null;
+        let wallets24h: number | null = null;
+        let watched: Record<string, number> | null = null;
+        const jobs: Promise<void>[] = [];
+        if (cfg.url) {
+          jobs.push(
+            d.projectDb.walletStats(cfg.projectId, chain, cfg.url, cfg.walletsSql).then(
+              (r) => void ((wallets = r.total), (wallets24h = r.last24h)),
+              (e) => void errors.push(`wallets: ${(e as Error).message}`),
+            ),
+          );
+        }
+        if (enabled && p.enabled) {
+          jobs.push(
+            d.hub.indexerCall(chainInfo(chain).component, `/watch/count?name=${encodeURIComponent(slug)}`).then(
+              (r) => {
+                if (!r.ok) return void errors.push(`watch/count: HTTP ${r.status}`);
+                const out: Record<string, number> = {};
+                for (const [k, v] of Object.entries((r.body ?? {}) as Record<string, unknown>)) if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+                watched = out;
+              },
+              (e) => void errors.push(`watch/count: ${(e as Error).name === 'TimeoutError' ? 'timed out' : (e as Error).message}`),
+            ),
+          );
+        }
+        await Promise.all(jobs);
+        return { chain, wallets, wallets24h, deposits24h: dep.d1, deposits7d: dep.d7, watched, error: errors.length ? errors.join('; ') : null };
+      }),
+    );
+    const stats: ProjectStats = { chains, recorder: d.recorder.status() };
+    return c.json(stats);
+  });
+
+  // ── apply (restart indexers whose tenants changed) ──
+  api.get('/apply', (c) => c.json({ pending: d.projects.pending() }));
+
+  api.post('/apply', async (c) => {
+    const b = await optionalBody(c);
+    let ids: string[];
+    if (b.components === undefined || b.components === null) ids = d.projects.pending();
+    else if (Array.isArray(b.components) && b.components.every((x) => typeof x === 'string')) ids = [...new Set(b.components as string[])];
+    else throw new HttpError(400, 'bad_request', 'components must be a list of component ids');
+    const indexers = new Set(CHAINS.map((x) => x.component));
+    for (const id of ids) if (!indexers.has(id)) throw new HttpError(400, 'bad_request', `${id} is not an indexer`);
+    const restarted: string[] = [];
+    const failed: { component: string; error: string }[] = [];
+    for (const id of ids) {
+      const at = new Date().toISOString();
+      try {
+        const { container } = await d.hub.scope.resolve(id);
+        if (container.State !== 'running') throw new HttpError(409, 'not_running', 'not running: it picks the change up when it starts');
+        await d.hub.action(id, 'restart');
+        d.projects.markApplied([id], at);
+        restarted.push(id);
+      } catch (e) {
+        failed.push({ component: id, error: (e as Error).message.slice(0, 300) });
+      }
+    }
+    log(c, 'projects.apply', null, { restarted, failed: failed.map((f) => f.component) });
+    const res: ProjectsApplyResult = { restarted, failed };
+    return c.json(res);
   });
 
   // ── users / audit ──

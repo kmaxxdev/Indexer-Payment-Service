@@ -20,6 +20,7 @@ Read this file first when resuming.
 | `nodes/tron` | java-tron Lite FullNode image + self-pruning entrypoint | app-zenith `services/tron-indexer/node` @ 4c8292f |
 | `observers/pumpfun` | Go pump.fun / PumpSwap trades observer (`cmd/observer-dex`) | falcon-monorepo-v2 `services/observer` @ cd12078 |
 | `edge` | Caddy: every public domain/path, configured by the panel over a unix socket | new |
+| `stores/dragonfly` | the one Dragonfly: stock image + start.sh that keeps the saved ACL `default` user in step with `HUB_DRAGONFLY_PASSWORD` | new (v2) |
 | `hub/with-config.sh` | wrapper every component starts through: pulls its env overlay from the panel | new |
 | `panel` | control panel: Node 24 + Hono + `node:sqlite` server, SolidJS SPA, `hub` CLI | new |
 | `compose.yaml`, `.env.example` | the stack | new |
@@ -185,13 +186,165 @@ Masking rule: a key is secret if it matches `/(KEY|TOKEN|SECRET|PASSWORD|PASS)$/
 `hub sessions revoke <login>`. Passwords: scrypt (N=2^15, r=8, p=1), never stored or logged in
 clear. There is no sign-up or password change in the web UI.
 
+## v2 contract: projects as tenants, one Dragonfly, nine chains, one domain
+This section wins over the older text above where they differ.
+
+### Chains and components
+| chain (= `network` field, `deposit_address.network`) | component / compose service | internal port | published on `HUB_BIND_IP` |
+|---|---|---|---|
+| `tron` | `tron-indexer` | 21040 | 20040 |
+| `solana` | `sol-indexer` | 21041 | 21041 |
+| `ton` | `ton-indexer` | 21042 | 21042 |
+| `ethereum` | `ethereum-indexer` | 21043 | 21043 |
+| `bsc` | `bsc-indexer` | 21044 | 21044 |
+| `polygon` | `polygon-indexer` | 21045 | 21045 |
+| `base` | `base-indexer` | 21046 | 21046 |
+| `arbitrum` | `arbitrum-indexer` | 21047 | 21047 |
+| `optimism` | `optimism-indexer` | 21048 | 21048 |
+
+The six EVM services run the same `indexers/evm` image with `EVM_CHAIN=<chain>`.
+
+### One Dragonfly
+- Service `dragonfly` (image `stores/dragonfly`), published on `${HUB_BIND_IP}:21640`, volume `dragonfly`.
+- `ACL SAVE` also writes `default`, and the saved entry beats `--requirepass` on boot: a changed password
+  would lock everyone out. An aclfile with other users but no `default` lets ANY password in (both checked
+  on v1.34.2). `start.sh` therefore rewrites the `default` line from `DRAGONFLY_PASSWORD` before every start.
+- Flags: `--aclfile=/data/users.acl`, `--maxmemory=${HUB_DRAGONFLY_MAXMEMORY:-4gb}`, snapshots every 5 min.
+- Every indexer uses `DRAGONFLY_URL=redis://default:${HUB_DRAGONFLY_PASSWORD}@dragonfly:6379`. Keys are
+  already prefixed per chain, so the chains never collide.
+- One ACL user per project, named after the project slug, managed by the panel (`panel/src/server/dragonfly.ts`).
+  The rule is pinned by an integration test against Dragonfly v1.34.2:
+  `ACL SETUSER <slug> on|off resetpass >pw resetkeys ~*:deposits:<slug> resetchannels -@all +@stream
+  +xgroup +ping +hello +auth +info +quit`, then `ACL SAVE` (aclfile `/data/users.acl`). What it leaves out:
+  - `reset`: Dragonfly rejects it.
+  - `XGROUP`: not in `@stream`, so it is granted by name.
+  - `@connection`: it includes ACL.
+  - `CLIENT`: it would allow KILL and PAUSE, and SETINFO alone cannot be granted. Clients ignore the
+    NOPERM on SETINFO. Checked with go-redis v9.20.1, the payments' client: the whole consumer cycle
+    works and other streams and commands get NOPERM.
+  - `XINFO`: Dragonfly skips the key check on `XINFO STREAM`.
+  
+  Re-setting a user's rule closes its live connections, so password rotation and disabling cut the
+  project's consumers on purpose. The reconcile at start leaves correct users alone.
+
+### Indexer env added in v2 (all four crates)
+- `TENANT_<id>_TOKEN_SHA256`: lowercase hex sha256 of the project token (optional).
+  - A request whose `X-Indexer-Token` hashes to it may only use `POST /watch`, `POST /watch/bulk`,
+    `GET /watch/count` and `DELETE /watch/:address`, and is routed to THAT tenant.
+  - A `?name=`/`?tenant=` naming a different tenant gets 403. Any other route gets 403.
+  - `INDEXER_ADMIN_TOKEN` keeps its full access, unchanged.
+  - Matching is constant-time over every tenant hash (no early exit on the first mismatch).
+- `HUB_DEPOSITS_STREAM` (unset or empty = off) and `HUB_DEPOSITS_MAXLEN` (default 1000000).
+  - When it is set, every deposit entry written to `<chain>:deposits:<tenant>` is also written, with the
+    same fields (which include `tenant` and `network`), to `XADD <HUB_DEPOSITS_STREAM> MAXLEN ~ <n> *`.
+  - Both XADDs go in the same atomic pipeline (MULTI/EXEC) as the existing write.
+  - A failure fails the emit exactly like the existing write does, so the existing retry covers both.
+    Duplicates in the hub stream are fine: the panel dedupes.
+- Tenants keep coming from `TENANT_IDS` and `TENANT_<id>_NAME|DATABASE_URL|SQL|STREAM`, and the indexer
+  still cold-loads addresses from the project's Postgres. In v2 the panel generates these keys (overlay) from
+  its projects table; compose no longer sets them.
+
+### Panel: projects
+- **SQLite migration 3:**
+  - `projects(id INTEGER PK, slug UNIQUE, name, enabled, token_hash, token_last4, created_at, created_by)`;
+  - `project_chains(project_id, chain, enabled, tenant_id, database_url_enc, sql, wallets_sql, stream,
+    updated_at, UNIQUE(project_id, chain), UNIQUE(chain, tenant_id))`;
+  - `deposits(...)` (see the types), `UNIQUE(chain, tenant, txid, log_index, to_addr)`.
+- **Slug:** `^[a-z][a-z0-9]{1,31}$`. It is the tenant name (`TENANT_<id>_NAME`), the default stream suffix
+  and the Dragonfly ACL user. Existing tenants are `meridian`, `polaris` and `zenith`.
+- **`tenant_id`:**
+  - Unique per chain and never changed once set: SOL `seen` keys depend on `id == 0`.
+  - A new chain gets the lowest free id for that chain. The import CLI sets ids explicitly.
+  - An id freed by a deleted project can be reused. The SOL `seen` markers of an old tenant 0 expire
+    after 7 days, so wait that long before giving id 0 on solana to a new project.
+  - Current ids: tron meridian=0, polaris=1, zenith=2; solana zenith=0; ton zenith=0.
+- **Defaults per chain:**
+  - `sql`: `SELECT address FROM deposit_address WHERE network='<chain>' AND status='ACTIVE'`.
+  - `wallets_sql`: `SELECT address, "createdAt" AS created_at, label, status FROM deposit_address WHERE
+    network='<chain>'`. The panel wraps it as a subquery for search, the since filter, ordering and paging.
+  - `stream`: `<chain>:deposits:<slug>`.
+- **Credentials:**
+  - Project token: `randomToken(32)`, shown once, stored as sha256.
+  - Dragonfly ACL password: shown once, never stored, set through ACL SETUSER. Rotating either one shows
+    the new value once.
+- **Overlay:** for an indexer component, the panel emits
+  - `TENANT_IDS` plus `TENANT_<id>_NAME|DATABASE_URL|SQL|STREAM|TOKEN_SHA256` for every enabled chain row
+    of every enabled project of that chain;
+  - `unset` for every `TENANT_<n>_*` key (n in 0..63) that is not emitted.
+  
+  The order of precedence is compose < mode < tenants < manual overrides. Changes take effect on the
+  indexer's restart: project edits mark the affected components "pending apply", and "Apply" restarts them.
+- **Deposit recorder:** a consumer in the panel process, on the shared Dragonfly as `default`.
+  - Group `hub-recorder` on `hub:deposits`, created at `$` with MKSTREAM.
+  - Reads with XREADGROUP COUNT 500 BLOCK 5000, inserts into SQLite with `INSERT OR IGNORE`, then XACKs.
+  - Reconnects with backoff.
+- **Project Postgres reads:**
+  - Done by the panel for the wallets and stats views and for "test connection".
+  - A pool per project chain, max 2 connections, `statement_timeout` 5 s, read-only transaction.
+  - The URL never leaves the server unmasked.
+
+### Panel API additions (shapes in `panel/src/shared/types.ts`)
+| method + path | body / query | answer |
+|---|---|---|
+| GET `/api/projects` | | `ProjectSummary[]` |
+| POST `/api/projects` | `{slug,name}` | `ProjectCreated` |
+| GET `/api/projects/:slug` | | `ProjectDetail` |
+| PUT `/api/projects/:slug` | `{name?,enabled?}` | `ProjectDetail` |
+| DELETE `/api/projects/:slug` | | `{ok}` (drops ACL user and chain rows; recorded deposits stay) |
+| PUT `/api/projects/:slug/chains/:chain` | `ProjectChainInput` | `ProjectDetail` |
+| POST `/api/projects/:slug/chains/:chain/test` | | `ChainTest` |
+| POST `/api/projects/:slug/rotate` | `{what:'token'|'dragonfly'}` | `{value}` (once) |
+| GET `/api/projects/:slug/connect` | | `ConnectInfo` |
+| GET `/api/projects/:slug/wallets` | `?chain&q&since(ISO)&limit(≤200)&offset` | `WalletPage` |
+| GET `/api/projects/:slug/deposits` | `?chain&since(ISO)&before(id)&limit(≤200)` | `DepositPage` |
+| GET `/api/projects/:slug/stats` | | `ProjectStats` |
+| GET `/api/apply` | | `{pending:string[]}` (component ids) |
+| POST `/api/apply` | `{components?:string[]}` | `{restarted:string[]}` |
+
+### Edge v2
+The panel builds two Caddy servers:
+- `public` on `:8080`, which is the only Coolify domain, `https://hub.<domain>:8080`.
+- `private` on `:8081`, published on `${HUB_BIND_IP}:21000`.
+
+System routes are generated, never stored, and listed read-only in GET /api/routes as `system`. Their ids
+are `sys:v1-<chain>`, `sys:hooks-*`, `sys:tron-node-*` and `sys:panel`. Order on each server:
+1. `/healthz`;
+2. user routes bound to a host;
+3. system routes;
+4. user routes for any host;
+5. the panel (public server only);
+6. 404.
+
+| path | upstream | notes |
+|---|---|---|
+| `/v1/<chain>/watch*` | `<component>:<port>`, strip `/v1/<chain>` | the indexer checks the token (project or admin) |
+| `/hooks/sol/*` | `sol-indexer:21041`, strip `/hooks` | Helius → `/sol/helius[/n]` |
+| `/hooks/ton/*` | `ton-indexer:21042`, strip `/hooks` | tonapi → `/ton/tonapi/<secret>` |
+| `/tron-node/walletsolidity/*` | `tron-node:8091`, strip `/tron-node` | header `X-Node-Token`, tokens: `NODE_TOKEN` env + panel tokens named `node-*` |
+| `/tron-node/wallet/*` | `tron-node:8090`, strip `/tron-node` | same |
+| `/` (public server only, last) | `panel:8080` | the panel UI and `/api` |
+
+Env:
+`HUB_PUBLIC_HOST` (e.g. `hub.example.com`) and `HUB_PRIVATE_ADDR` (default `10.0.5.1`), used for the
+connect snippets.
+
+### CLI additions
+- `hub project add <slug> [--name N]` prints the token and the Dragonfly password once.
+- `hub project import <slug> --chain tron:2 --chain solana:0 … [--db-url-env VAR]` creates the rows with
+  fixed tenant ids. The DB URL is taken from the named env var so it never appears in shell history.
+- `hub dragonfly import --from <redis-url> [--match 'tron:*' …] [--dry-run]` copies keys with SCAN + DUMP +
+  RESTORE (REPLACE off by default; existing keys are skipped and reported).
+
 ## Plan
 1. ✅ Skeleton: copy code, PLAN (this file)
 2. ✅ Wrapper (tested under bash and busybox), Dockerfiles from the repo root, node history file, edge image
 3. ✅ Panel server + CLI (agent), security review + fixes
 4. ✅ Panel web UI (agent)
 5. ✅ compose.yaml + .env.example + README (Coolify, migration from the current resources)
-6. ⏳ Build every image, test the panel against stub containers, review, commit
+6. ✅ Build every image, test the panel against stub containers, review, commit
+7. ✅ v2 (one Dragonfly, projects as tenants with their own tokens and ACL users, nine chains, deposit
+   history, edge with system routes on one domain + the private listener), see "v2 contract"
+8. ⏳ Migration on prod-host (README "Moving from the separate resources")
 
 ## Log
 - 2026-10-07: repo created; code copied (app-zenith 4c8292f, falcon cd12078).
@@ -205,3 +358,24 @@ clear. There is no sign-up or password change in the web UI.
   numbers validated in the entrypoint (a bad value no longer disables the free-space guard); prune
   marked running before the request file goes; panel fixes (limiter, per-component internal auth,
   dangerous keys, master-key check, proxies, routes, upstream deny list, cookie) by the server agent.
+- 2026-10-09: v2.
+  - Indexers: project tokens (`TENANT_<id>_TOKEN_SHA256`) and the `hub:deposits` copy in all four crates.
+    EVM presets for polygon, base, arbitrum and optimism, USDT by default and USDC opt-in through
+    `EVM_TOKENS`, balances mode for native coins, OP-stack `l1Fee` in the balances accounting.
+  - Panel: projects, ACL users, the recorder, project Postgres reads, the tenants overlay layer (TENANT_*
+    overrides are refused), edge v2, CLI `project`/`dragonfly import`, and the UI pages.
+  - Wrapper: `HUB_REQUIRE_PANEL=1` on the indexers, which never start without their tenants.
+  - Compose: one Dragonfly, six EVM services, limits and stop grace periods everywhere, node heap 32g.
+  - Open items:
+    - the deposits table is never pruned;
+    - `+info` lets project users read server INFO;
+    - (resolved) a changed `HUB_DRAGONFLY_PASSWORD` vs the saved aclfile is handled by `stores/dragonfly/start.sh`.
+  - Edge: anything else under /v1/, /hooks/ or /tron-node/ is a 404 (never the panel).
+  - End-to-end run in a throwaway compose project (panel, edge, dragonfly, ethereum-indexer on publicnode, a
+    Postgres stub), with no production env:
+    - project created via the API; the overlay gave the indexer its tenant and it cold-loaded 3 addresses;
+    - 144 real USDT/ETH deposits went to the tenant stream, `hub:deposits`, the recorder and the UI;
+    - the project token worked on public, private and direct, a foreign tenant or `/status` got 403;
+    - node routes without the token got 401, and the ACL user was limited to its stream (go-redis v9.20.1
+      consumer cycle verified);
+    - the UI was checked in a browser against the real server.

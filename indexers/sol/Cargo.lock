@@ -1567,6 +1567,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "solana-pubkey",
  "sqlx",
  "subtle",

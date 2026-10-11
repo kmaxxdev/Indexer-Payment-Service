@@ -5,7 +5,7 @@ import type { ComponentDef } from './components.ts';
 import { decrypt, encrypt } from './crypto.ts';
 import { now, type DB } from './db.ts';
 import { invalidValue, renderModeEnv, validKey } from './overlay.ts';
-import { isReservedKey, validateSetting } from './components.ts';
+import { isReservedKey, isTenantKey, validateSetting } from './components.ts';
 import { silentLogger, type Logger } from './log.ts';
 import { isMasked, maskValue } from './mask.ts';
 import { HttpError } from './errors.ts';
@@ -135,6 +135,9 @@ export class StateStore {
     for (const [k, v] of entries) {
       if (!validKey(k)) throw new HttpError(400, 'bad_key', `invalid env key ${JSON.stringify(k)} (must match ^[A-Z_][A-Z0-9_]*$)`);
       if (isReservedKey(k)) throw new HttpError(400, 'reserved_key', `${k} cannot be overridden from the panel`);
+      // dropping a stale one (from before v2) is allowed
+      if (isTenantKey(k) && v !== null)
+        throw new HttpError(400, 'managed_key', `${k} is generated from the Projects page (tenants): edit the project instead of overriding it`);
       if (v !== null && typeof v !== 'string') throw new HttpError(400, 'bad_value', `${k}: value must be a string or null`);
       if (typeof v === 'string') {
         const bad = invalidValue(v);

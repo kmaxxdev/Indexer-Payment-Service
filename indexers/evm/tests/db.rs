@@ -1,6 +1,7 @@
 //! Tests against the local dev Postgres / Dragonfly: the throwaway database
 //! `appzenith_evm_ix_test` (already migrated) and Redis db 13, touching only rows and keys they
 //! create. When either service is not reachable the test says so and passes (CI without them).
+//! `EVM_TEST_REDIS_URL` points the Redis tests at another server (a throwaway Dragonfly).
 
 mod common;
 
@@ -31,7 +32,8 @@ async fn pg() -> Option<PgPool> {
 }
 
 async fn redis() -> Option<redis::aio::ConnectionManager> {
-    let client = redis::Client::open(REDIS).ok()?;
+    let url = std::env::var("EVM_TEST_REDIS_URL").unwrap_or_else(|_| REDIS.to_string());
+    let client = redis::Client::open(url).ok()?;
     match tokio::time::timeout(Duration::from_secs(3), client.get_connection_manager()).await {
         Ok(Ok(c)) => Some(c),
         Ok(Err(e)) => {
@@ -208,6 +210,50 @@ async fn redis_cursor_and_stream_round_trip() {
     assert_eq!(f["amount_raw"], "340282366920938463463374607431768211457");
     assert_eq!(f["tenant"], "test");
     assert_eq!(f["decimals"], "18");
+}
+
+#[tokio::test]
+async fn the_hub_stream_gets_the_same_entry_in_the_same_transaction() {
+    let Some(con) = redis().await else { return };
+    let tag = unique();
+    let stream = format!("polygon:deposits:test-{tag}");
+    let hub = format!("hub:deposits:test-{tag}");
+    let d = Deposit {
+        network: "polygon".into(),
+        asset: "USDT".into(),
+        contract: Some("0xc2132D05D31c914a87C6611C10748AEb04B58e8F".into()),
+        txid: format!("0x{}", "cd".repeat(32)),
+        log_index: 7,
+        block_num: 70_000_000,
+        to_addr: "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed".into(),
+        from_addr: Some("0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359".into()),
+        amount_raw: "1000000".into(),
+        decimals: 6,
+        confirmations: 0,
+        block_ts_ms: 1_700_000_000_000,
+    };
+    let sink = RedisSink::new(con.clone()).with_hub(Some(hub.clone()), 3);
+    for _ in 0..12 {
+        sink.emit(&stream, "zenith", &d).await.unwrap();
+    }
+    let mut c = con.clone();
+    type Entries = Vec<(String, Vec<(String, String)>)>;
+    let own: Entries = redis::cmd("XRANGE").arg(&stream).arg("-").arg("+").query_async(&mut c).await.unwrap();
+    let copy: Entries = redis::cmd("XRANGE").arg(&hub).arg("-").arg("+").query_async(&mut c).await.unwrap();
+
+    // a hub key that is not a stream fails the emit (the caller retries both)
+    let _: () = redis::cmd("DEL").arg(&hub).query_async(&mut c).await.unwrap();
+    let _: () = redis::cmd("SET").arg(&hub).arg("x").query_async(&mut c).await.unwrap();
+    let failed = sink.emit(&stream, "zenith", &d).await;
+    let _: () = redis::cmd("DEL").arg(&stream).arg(&hub).query_async(&mut c).await.unwrap();
+
+    assert_eq!(own.len(), 12, "the tenant stream is never trimmed");
+    assert!(!copy.is_empty() && copy.len() <= 12, "MAXLEN ~ trims the hub copy, at most to the exact count");
+    let fields = |e: &(String, Vec<(String, String)>)| e.1.clone();
+    assert_eq!(fields(own.last().unwrap()), fields(copy.last().unwrap()), "the same fields, in the same order");
+    let f: std::collections::HashMap<String, String> = fields(copy.last().unwrap()).into_iter().collect();
+    assert_eq!((f["tenant"].as_str(), f["network"].as_str(), f["log_index"].as_str()), ("zenith", "polygon", "7"));
+    assert!(failed.is_err(), "a failed hub write fails the emit");
 }
 
 #[tokio::test]

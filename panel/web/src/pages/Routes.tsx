@@ -14,6 +14,10 @@ const UPSTREAMS: { value: string; hint: string }[] = [
   { value: 'ton-indexer:21042', hint: 'TON indexer' },
   { value: 'ethereum-indexer:21043', hint: 'Ethereum indexer' },
   { value: 'bsc-indexer:21044', hint: 'BNB Chain indexer' },
+  { value: 'polygon-indexer:21045', hint: 'Polygon indexer' },
+  { value: 'base-indexer:21046', hint: 'Base indexer' },
+  { value: 'arbitrum-indexer:21047', hint: 'Arbitrum indexer' },
+  { value: 'optimism-indexer:21048', hint: 'Optimism indexer' },
   { value: 'pumpfun-observer:9090', hint: 'pump.fun observer' },
 ];
 const CUSTOM = '__custom__';
@@ -201,6 +205,10 @@ export default function RoutesPage() {
         </Show>
       </div>
 
+      <Show when={(poll.data()?.system.length ?? 0) > 0}>
+        <SystemRoutes routes={poll.data()!.system} />
+      </Show>
+
       <Show when={editing()}>
         {(ed) => (
           <RouteForm
@@ -378,5 +386,54 @@ function RouteForm(props: { id: string | null; initial: RouteInput; tokens: Toke
         <ErrorNote>{err()}</ErrorNote>
       </Show>
     </SidePanel>
+  );
+}
+
+/** Routes the panel generates (docs/PLAN.md, "Edge v2"): shown, never edited. */
+function SystemRoutes(props: { routes: Route[] }) {
+  return (
+    <section class="mt-5">
+      <h2 class="section-title">
+        {t('rt_system')} <span class="font-normal normal-case">· {props.routes.length}</span>
+      </h2>
+      <p class="muted mb-2 text-xs">{t('rt_system_sub')}</p>
+      <div class="card overflow-x-auto">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th>{t('rt_host')}</th>
+              <th>{t('rt_path')}</th>
+              <th>{t('rt_upstream')}</th>
+              <th>{t('rt_auth')}</th>
+              <th>{t('rt_note')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <For each={props.routes}>
+              {(r) => (
+                <tr classList={{ 'opacity-60': !r.enabled }}>
+                  <td class="mono whitespace-nowrap">{r.host || <span class="muted">{t('rt_any_host')}</span>}</td>
+                  <td class="mono whitespace-nowrap">
+                    {r.path_prefix}
+                    <Show when={r.strip_prefix}>
+                      <span class="badge badge-grey ml-1" title={t('rt_strip')}>
+                        strip
+                      </span>
+                    </Show>
+                  </td>
+                  <td class="mono whitespace-nowrap">{r.upstream}</td>
+                  <td>
+                    <Show when={r.auth === 'token'} fallback={<span class="muted">{t('rt_auth_none')}</span>}>
+                      <span class="badge badge-violet">{r.auth_header}</span>
+                    </Show>
+                  </td>
+                  <td class="muted text-xs">{r.note}</td>
+                </tr>
+              )}
+            </For>
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }

@@ -144,6 +144,28 @@ unset ⇒ loopback callers only); max 10 000 addresses per request.
   watched, tenants:[{tenant, rows, new, deposits} | {tenant, error}]}`, 503 when a query failed.
 - `POST /provider/resync` (admin), `POST /ton/tonapi/:secret` (the tonapi receiver, one for all tenants).
 
+### Project tokens and the hub deposit copy (v2)
+
+- `TENANT_<id>_TOKEN_SHA256` (`TON_TENANT_<id>_TOKEN_SHA256` wins; the single-tenant setup reads `TENANT_0_TOKEN_SHA256` too; a repo-root `.env` never supplies the generic form, it is TRON's) (optional): the lowercase hex sha256 of a project token
+  (exactly 64 `[0-9a-f]`, else the config fails; two tenants may not share one). A request whose
+  `X-Indexer-Token` hashes to it may only call `POST /watch`, `POST /watch/bulk`, `GET /watch/count`
+  and `DELETE /watch/:address`, and always acts on THAT tenant (no `?name=` needed). A `?name=` /
+  `?tenant=` naming any other tenant → 403; every other route (`/status`, `/health`, `/reload`, `/provider/resync`)
+  → 403. Matching hashes the token once and compares it in constant time with every tenant's hash.
+  `INDEXER_ADMIN_TOKEN` keeps its full access; without project tokens nothing changes.
+- `HUB_DEPOSITS_STREAM` (unset or empty = off) and `HUB_DEPOSITS_MAXLEN` (default 1000000, a positive
+  integer): every entry XADDed to a tenant stream is also XADDed, with the same fields, to
+  `<HUB_DEPOSITS_STREAM> MAXLEN ~ <n> *`, both in one MULTI/EXEC. A failure fails the emit exactly
+  like the tenant write alone (so the existing retry covers both; the panel dedupes the hub copy).
+  The hub stream may not be one of the tenant streams. Off ⇒ the single plain XADD of before.
+- Tests: `cargo test` covers both offline; the dual write against a real store is `#[ignore]`d:
+  `docker run --rm -d -p 127.0.0.1:16379:6379 docker.dragonflydb.io/dragonflydb/dragonfly:v1.34.2`, then
+  `HUB_TEST_DRAGONFLY_URL=redis://127.0.0.1:16379 cargo test -- --ignored hub_copy`.
+  A deposit owned by two tenants (overlapping SQL) is copied once per tenant entry. A project token
+  may push service wallets too: they are recorded under its own tenant only (other tenants sharing
+  the wallet keep theirs; `DELETE` drops only its own ownership). The tonapi receiver keeps its
+  secret path check.
+
 ## Shared multi-tenant deployment
 
 **Model.** The watched set is one packed map (`registry.rs`): address (normalized raw `wc:<hex>`) →

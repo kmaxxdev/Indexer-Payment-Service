@@ -1,4 +1,4 @@
-//! Balances mode (`EVM_NATIVE_MODE=balances`, the BSC default): native deposits found from the
+//! Balances mode (`EVM_NATIVE_MODE=balances`, the default on every chain but Ethereum): native deposits found from the
 //! balances of the watched deposit addresses instead of from every block.
 //!
 //! Every `EVM_BALANCE_SCAN_SECS` a round reads, at the followed (final) head B, the native balance
@@ -10,7 +10,7 @@
 //! successful top-level transaction to the address with a value is a deposit, emitted exactly as
 //! blocks mode emits it (txid, log_index -1, block, block_ts_ms), so the consumer dedupes it the
 //! same way. The address's own transactions in those blocks (a sweep, the fee of a token sweep) are
-//! accounted from their receipts; an increase that the block's top-level transactions do not
+//! accounted from their receipts (plus the OP-stack `l1Fee`); an increase that the block's top-level transactions do not
 //! explain (BNB sent by a contract: an internal transfer) is not emitted but raised as an alert
 //! (ERROR line, `/status` → `balances.alerts`, the minute line's `bal_alerts`) with the address,
 //! the amount and the block, for an operator to credit by hand.
@@ -285,6 +285,9 @@ pub fn explain(addr: &Addr20, blocks: &[Arc<BlockTxs>], receipts: &HashMap<H256,
                     .or(tx.gas_price)
                     .ok_or_else(|| anyhow::anyhow!("no gas price for {}", evm::h256_hex(&tx.hash)))?;
                 explained -= big(&price) * BigInt::from(used);
+                if let Some(l1) = &r.l1_fee {
+                    explained -= big(l1);
+                }
                 if r.success {
                     explained -= big(&tx.value);
                 }
@@ -925,7 +928,7 @@ mod tests {
     }
 
     fn receipt(tag: u8, n: u64, ok: bool, gas: Option<u64>) -> (H256, Receipt) {
-        ([tag; 32], Receipt { success: ok, block_number: n, block_hash: [n as u8; 32], tx_hash: [tag; 32], gas_used: gas, effective_gas_price: Some(u(3)) })
+        ([tag; 32], Receipt { success: ok, block_number: n, block_hash: [n as u8; 32], tx_hash: [tag; 32], gas_used: gas, effective_gas_price: Some(u(3)), l1_fee: None })
     }
 
     const X: Addr20 = [0x11; 20];
@@ -949,6 +952,18 @@ mod tests {
         assert!(explain(&X, std::slice::from_ref(&b), &HashMap::new()).is_err());
         let nogas: HashMap<H256, Receipt> = [receipt(1, 7, true, Some(1)), receipt(2, 7, false, Some(1)), receipt(3, 7, true, None)].into_iter().collect();
         assert!(explain(&X, &[b], &nogas).is_err());
+    }
+
+    #[test]
+    fn the_op_stack_l1_fee_of_a_sweep_is_accounted() {
+        // Base / Optimism: a sweep of 20 pays 21000 gas at 3 and an L1 data fee of 700
+        let b = block(7, vec![tx(1, 0, 0x55, Some(0x11), 50), tx(3, 1, 0x11, Some(0x99), 20)]);
+        let (h3, mut r3) = receipt(3, 7, true, Some(21_000));
+        r3.l1_fee = Some(u(700));
+        let receipts: HashMap<H256, Receipt> = [receipt(1, 7, true, Some(21_000)), (h3, r3)].into_iter().collect();
+        let acc = explain(&X, &[b], &receipts).unwrap();
+        assert_eq!(acc.hits.len(), 1);
+        assert_eq!(acc.explained, BigInt::from(50 - 20 - 21_000 * 3 - 700));
     }
 
     #[test]

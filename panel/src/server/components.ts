@@ -1,7 +1,7 @@
 // The components registry (docs/PLAN.md, "Components registry"). The panel only ever acts on these
 // ids, and only on containers of its own compose project whose service label matches `service`.
 
-import type { Kind, ModeDef } from '../shared/types.ts';
+import type { ChainId, Kind, ModeDef } from '../shared/types.ts';
 
 export type EnvDoc = Record<string, string>;
 
@@ -27,12 +27,44 @@ export type ComponentDef = {
   env: EnvDoc;
   /** Ports offered as edge route upstreams ("service:port"). */
   ports: number[];
+  /** Indexers: the chain whose tenants (projects) the panel generates into the overlay. */
+  chain?: ChainId;
+  /** Indexers: the crate's env prefix whose TENANT_* variants win over the plain ones (SOL, TON, EVM). */
+  tenantPrefix?: string;
 };
 
-/** Public RPC endpoints (the evm-indexer's own defaults, indexers/evm/src/config.rs). */
-export const PUBLIC_RPC: Record<'ethereum' | 'bsc', string> = {
-  ethereum: 'https://ethereum-rpc.publicnode.com',
-  bsc: 'https://bsc-rpc.publicnode.com',
+export type EvmChain = 'ethereum' | 'bsc' | 'polygon' | 'base' | 'arbitrum' | 'optimism';
+
+/** The nine chains, their indexer component and its internal port (docs/PLAN.md, "v2 contract"). */
+export const CHAINS: { chain: ChainId; component: string; port: number; net: string }[] = [
+  { chain: 'tron', component: 'tron-indexer', port: 21040, net: 'TRON' },
+  { chain: 'solana', component: 'sol-indexer', port: 21041, net: 'SOLANA' },
+  { chain: 'ton', component: 'ton-indexer', port: 21042, net: 'TON' },
+  { chain: 'ethereum', component: 'ethereum-indexer', port: 21043, net: 'ETHEREUM' },
+  { chain: 'bsc', component: 'bsc-indexer', port: 21044, net: 'BSC' },
+  { chain: 'polygon', component: 'polygon-indexer', port: 21045, net: 'POLYGON' },
+  { chain: 'base', component: 'base-indexer', port: 21046, net: 'BASE' },
+  { chain: 'arbitrum', component: 'arbitrum-indexer', port: 21047, net: 'ARBITRUM' },
+  { chain: 'optimism', component: 'optimism-indexer', port: 21048, net: 'OPTIMISM' },
+];
+export const CHAIN_IDS: ChainId[] = CHAINS.map((c) => c.chain);
+
+export function isChainId(v: unknown): v is ChainId {
+  return typeof v === 'string' && (CHAIN_IDS as string[]).includes(v);
+}
+
+export function chainInfo(chain: ChainId): (typeof CHAINS)[number] {
+  return CHAINS.find((c) => c.chain === chain)!;
+}
+
+/** Public RPC endpoints per EVM chain, first preferred (the first one is the evm-indexer's own default). */
+export const PUBLIC_RPC: Record<EvmChain, string[]> = {
+  ethereum: ['https://ethereum-rpc.publicnode.com', 'https://eth.drpc.org'],
+  bsc: ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.bnbchain.org'],
+  polygon: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org'],
+  base: ['https://base-rpc.publicnode.com', 'https://mainnet.base.org'],
+  arbitrum: ['https://arbitrum-one-rpc.publicnode.com', 'https://arb1.arbitrum.io/rpc'],
+  optimism: ['https://optimism-rpc.publicnode.com', 'https://mainnet.optimism.io'],
 };
 
 /** Env keys whose value is a comma list: empty elements are dropped after the template fills it. */
@@ -89,16 +121,20 @@ const WRAPPER_ENV: EnvDoc = {
   HUB_DISABLED: 'Compose default on/off: 1 = off until switched on in the panel.',
 };
 
+/** TENANT_IDS and TENANT_<n>_* are generated from the Projects page (isTenantKey), never set here. */
 const TENANT_ENV: EnvDoc = {
-  TENANT_IDS: 'Comma list of tenant ids (one Postgres + one output stream each).',
-  TENANT_0_NAME: 'Tenant 0 name (stream suffix, /watch?name=).',
-  TENANT_0_DATABASE_URL: "Tenant 0 Postgres URL (read-only: the watched addresses query).",
-  TENANT_0_SQL: 'Tenant 0 watched-address query (default per chain).',
-  TENANT_0_STREAM: 'Tenant 0 output stream (default <chain>:deposits:<name>).',
+  TENANT_IDS: 'Generated from the Projects page: the tenant ids of every enabled project on this chain.',
 };
 
+/** Keys the tenants layer owns: manual overrides of them are refused (they would fight the generator). */
+export function isTenantKey(key: string): boolean {
+  return /^(?:(?:SOL|TON|EVM)_)?TENANT_(?:IDS|\d+_[A-Z0-9_]+)$/.test(key);
+}
+
 const INDEXER_COMMON: EnvDoc = {
-  DRAGONFLY_URL: "The indexer's own Dragonfly: cursor, registry and every tenant's output stream.",
+  DRAGONFLY_URL: 'The shared Dragonfly (as default): cursor, registry, every tenant stream and hub:deposits.',
+  HUB_DEPOSITS_STREAM: 'Every deposit is also written here for the panel recorder (unset = off).',
+  HUB_DEPOSITS_MAXLEN: 'Approximate max length of the hub deposits stream (default 1000000).',
   INDEXER_ADMIN_TOKEN: 'If set, /status, /watch, /reload require it in X-Indexer-Token (payments sends it).',
   INDEXER_RELOAD_INTERVAL_MS: 'Tenant SQL re-run interval, ms (the backstop behind /watch).',
 };
@@ -113,32 +149,31 @@ const BACKFILL_ENV = (p: string): EnvDoc => ({
   [`${p}_INDEXER_PORT`]: 'HTTP port of the registry / status API.',
 });
 
-const EVM_ENV = (chain: 'ethereum' | 'bsc'): EnvDoc => ({
-  EVM_CHAIN: 'ethereum | bsc: the network label on every deposit and every default.',
-  EVM_RPC_URLS: `JSON-RPC endpoints, comma list, first preferred (unset: ${PUBLIC_RPC[chain]}).`,
+const EVM_ENV = (chain: EvmChain): EnvDoc => ({
+  EVM_CHAIN: `${chain}: the network label on every deposit and every default.`,
+  EVM_RPC_URLS: `JSON-RPC endpoints, comma list, first preferred (unset: ${PUBLIC_RPC[chain][0]}).`,
   EVM_RPS: 'Requests per second across all endpoints (unset: no throttle).',
   EVM_TOKENS: 'SYMBOL:0xCONTRACT:DECIMALS list (default: USDT).',
   EVM_FINALITY: 'finalized (default) | safe | N (latest − N).',
-  EVM_NATIVE: 'Watch native ETH / BNB transfers (true/false).',
-  EVM_NATIVE_MODE: 'blocks | balances (default: ethereum blocks, bsc balances).',
+  EVM_NATIVE: 'Watch native coin transfers (true/false).',
+  EVM_NATIVE_MODE: 'blocks | balances (default per chain).',
   EVM_BALANCE_SCAN_SECS: 'balances mode: seconds between rounds.',
   EVM_BALANCE_BATCH: 'balances mode: addresses per eth_call (1..15000).',
-  EVM_POLL_MS: 'Head poll interval, ms (ethereum 12000, bsc 3000).',
-  EVM_MAX_RANGE: 'Max blocks per eth_getLogs (ethereum 50, bsc 100).',
-  EVM_RECENT_BLOCKS: 'Recent-block window kept for late registrations (ethereum 600, bsc 8000).',
+  EVM_POLL_MS: 'Head poll interval, ms (default per chain).',
+  EVM_MAX_RANGE: 'Max blocks per eth_getLogs (default per chain).',
+  EVM_RECENT_BLOCKS: 'Recent-block window kept for late registrations (default per chain).',
   EVM_BOOT_REWIND: 'Blocks re-read before the saved cursor after a restart (0 disables).',
   EVM_FETCH_CONCURRENCY: 'Parallel block fetches while catching up.',
   EVM_START_BLOCK: 'First block on a first boot only (default: the finalized head).',
   EVM_HEALTH_STALE_SECS: '/health turns 503 when the cursor has not moved for this long.',
-  EVM_INDEXER_PORT: 'HTTP port (ethereum 21043, bsc 21044).',
+  EVM_INDEXER_PORT: `HTTP port (${chainInfo(chain).port} in the stack).`,
   EVM_INDEXER_ADMIN_TOKEN: 'Wins over INDEXER_ADMIN_TOKEN.',
   EVM_RELOAD_INTERVAL_MS: 'Wins over INDEXER_RELOAD_INTERVAL_MS.',
-  EVM_TENANT_IDS: 'Wins over TENANT_IDS (EVM_TENANT_<n>_* wins over TENANT_<n>_*).',
   ...INDEXER_COMMON,
   ...TENANT_ENV,
 });
 
-const evmModes = (chain: 'ethereum' | 'bsc'): ModeDef[] => [
+const evmModes = (chain: EvmChain): ModeDef[] => [
   {
     id: 'quicknode',
     label: 'QuickNode + public fallback',
@@ -151,25 +186,29 @@ const evmModes = (chain: 'ethereum' | 'bsc'): ModeDef[] => [
     fields: [{ name: 'url', label: 'RPC URL', secret: false, required: true, placeholder: 'http://host:8545' }],
     env: { EVM_RPC_URLS: '{url}' },
   },
-  { id: 'public', label: `Public node (${new URL(PUBLIC_RPC[chain]).host})`, fields: [], env: { EVM_RPC_URLS: '{public}' } },
+  { id: 'public', label: `Public nodes (${PUBLIC_RPC[chain].map((u) => new URL(u).host).join(', ')})`, fields: [], env: { EVM_RPC_URLS: '{public}' } },
 ];
 
-const DRAGONFLY_ENV: EnvDoc = {};
-
-const dragonfly = (chain: string, label: string): ComponentDef => ({
-  id: `${chain}-dragonfly`,
-  label: `Dragonfly (${label})`,
-  kind: 'store',
-  service: `${chain}-dragonfly`,
-  url: null,
-  statusKind: null,
-  dataPaths: ['/data'],
-  stopTimeoutS: 30,
-  wrapped: false,
-  modes: [],
-  env: DRAGONFLY_ENV,
-  ports: [6379],
-});
+const evmIndexer = (chain: EvmChain, label: string): ComponentDef => {
+  const { component, port } = chainInfo(chain);
+  return {
+    id: component,
+    label,
+    kind: 'indexer',
+    service: component,
+    url: `http://${component}:${port}`,
+    statusKind: 'indexer',
+    adminTokenKeys: ['EVM_INDEXER_ADMIN_TOKEN', 'INDEXER_ADMIN_TOKEN'],
+    dataPaths: [],
+    stopTimeoutS: 30,
+    wrapped: true,
+    modes: evmModes(chain),
+    env: { ...WRAPPER_ENV, ...EVM_ENV(chain) },
+    ports: [port],
+    chain,
+    tenantPrefix: 'EVM',
+  };
+};
 
 export const COMPONENTS: ComponentDef[] = [
   {
@@ -257,6 +296,7 @@ export const COMPONENTS: ComponentDef[] = [
       ...TENANT_ENV,
     },
     ports: [21040],
+    chain: 'tron',
   },
   {
     id: 'ton-indexer',
@@ -295,6 +335,8 @@ export const COMPONENTS: ComponentDef[] = [
       ...TENANT_ENV,
     },
     ports: [21042],
+    chain: 'ton',
+    tenantPrefix: 'TON',
   },
   {
     id: 'sol-indexer',
@@ -329,43 +371,20 @@ export const COMPONENTS: ComponentDef[] = [
       HELIUS_WEBHOOK_SHARD_SIZE: 'Addresses per webhook shard.',
       SOL_INDEXER_RPC_PACE_MS: 'Pause between backfill RPC calls, ms.',
       SOL_INDEXER_RELOAD_INTERVAL_MS: 'Wins over INDEXER_RELOAD_INTERVAL_MS.',
-      SOL_TENANT_IDS: 'Wins over TENANT_IDS (SOL_TENANT_<n>_* wins over TENANT_<n>_*).',
       ...BACKFILL_ENV('SOL'),
       ...INDEXER_COMMON,
       ...TENANT_ENV,
     },
     ports: [21041],
+    chain: 'solana',
+    tenantPrefix: 'SOL',
   },
-  {
-    id: 'ethereum-indexer',
-    label: 'Ethereum indexer',
-    kind: 'indexer',
-    service: 'ethereum-indexer',
-    url: 'http://ethereum-indexer:21043',
-    statusKind: 'indexer',
-    adminTokenKeys: ['EVM_INDEXER_ADMIN_TOKEN', 'INDEXER_ADMIN_TOKEN'],
-    dataPaths: [],
-    stopTimeoutS: 30,
-    wrapped: true,
-    modes: evmModes('ethereum'),
-    env: { ...WRAPPER_ENV, ...EVM_ENV('ethereum') },
-    ports: [21043],
-  },
-  {
-    id: 'bsc-indexer',
-    label: 'BNB Chain indexer',
-    kind: 'indexer',
-    service: 'bsc-indexer',
-    url: 'http://bsc-indexer:21044',
-    statusKind: 'indexer',
-    adminTokenKeys: ['EVM_INDEXER_ADMIN_TOKEN', 'INDEXER_ADMIN_TOKEN'],
-    dataPaths: [],
-    stopTimeoutS: 30,
-    wrapped: true,
-    modes: evmModes('bsc'),
-    env: { ...WRAPPER_ENV, ...EVM_ENV('bsc') },
-    ports: [21044],
-  },
+  evmIndexer('ethereum', 'Ethereum indexer'),
+  evmIndexer('bsc', 'BNB Chain indexer'),
+  evmIndexer('polygon', 'Polygon indexer'),
+  evmIndexer('base', 'Base indexer'),
+  evmIndexer('arbitrum', 'Arbitrum One indexer'),
+  evmIndexer('optimism', 'OP Mainnet indexer'),
   {
     id: 'pumpfun-observer',
     label: 'pump.fun trades observer',
@@ -420,11 +439,20 @@ export const COMPONENTS: ComponentDef[] = [
     },
     ports: [9090],
   },
-  dragonfly('tron', 'TRON'),
-  dragonfly('ton', 'TON'),
-  dragonfly('sol', 'Solana'),
-  dragonfly('ethereum', 'Ethereum'),
-  dragonfly('bsc', 'BNB Chain'),
+  {
+    id: 'dragonfly',
+    label: 'Dragonfly (shared)',
+    kind: 'store',
+    service: 'dragonfly',
+    url: null,
+    statusKind: null,
+    dataPaths: ['/data'],
+    stopTimeoutS: 30,
+    wrapped: false,
+    modes: [],
+    env: {},
+    ports: [],
+  },
   {
     id: 'edge',
     label: 'Edge router',
@@ -448,9 +476,13 @@ export function getComponent(id: string): ComponentDef | undefined {
 }
 
 export function publicRpcFor(id: string): string {
-  if (id === 'ethereum-indexer') return PUBLIC_RPC.ethereum;
-  if (id === 'bsc-indexer') return PUBLIC_RPC.bsc;
-  return '';
+  const chain = getComponent(id)?.chain;
+  return chain && chain in PUBLIC_RPC ? PUBLIC_RPC[chain as EvmChain].join(',') : '';
+}
+
+/** The indexer component of a chain. */
+export function chainComponent(chain: ChainId): ComponentDef {
+  return getComponent(chainInfo(chain).component)!;
 }
 
 /** "service:port" upstreams offered to edge routes. */

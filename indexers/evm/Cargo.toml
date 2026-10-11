@@ -2,7 +2,7 @@
 name = "evm-indexer"
 version = "0.1.0"
 edition = "2021"
-description = "EVM deposit indexer (Ethereum, BNB Smart Chain) — follows finalized blocks over JSON-RPC, matches native and ERC-20 transfers against a large watched-address set locally, emits idempotent deposit events in the tron-indexer stream shape. Project-agnostic, multi-tenant."
+description = "EVM deposit indexer (Ethereum, BNB Smart Chain, Polygon, Base, Arbitrum, Optimism) — follows finalized blocks over JSON-RPC, matches native and ERC-20 transfers against a large watched-address set locally, emits idempotent deposit events in the tron-indexer stream shape. Project-agnostic, multi-tenant."
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -25,6 +25,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 subtle = "2"
+# project tokens are configured as their sha256 (TENANT_<id>_TOKEN_SHA256); already in the tree via sqlx
+sha2 = "0.10"
 
 [dev-dependencies]
 # paused clock for the supervision / retry tests

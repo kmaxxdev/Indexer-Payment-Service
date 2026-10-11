@@ -587,8 +587,8 @@ function Val(props: { v: string | null }) {
 }
 
 function SourceBadge(props: { s: EnvRow['source'] }) {
-  const cls = () => (props.s === 'override' ? 'badge-amber' : props.s === 'mode' ? 'badge-blue' : 'badge-grey');
-  const key = (): Key => (props.s === 'override' ? 'src_override' : props.s === 'mode' ? 'src_mode' : 'src_compose');
+  const cls = () => (props.s === 'override' ? 'badge-amber' : props.s === 'mode' ? 'badge-blue' : props.s === 'tenants' ? 'badge-violet' : 'badge-grey');
+  const key = (): Key => (props.s === 'override' ? 'src_override' : props.s === 'mode' ? 'src_mode' : props.s === 'tenants' ? 'src_tenants' : 'src_compose');
   return <span class={`badge ${cls()}`}>{t(key())}</span>;
 }
 

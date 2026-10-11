@@ -2,7 +2,8 @@
 //! window back-fill of a `/watch` push (a reverted receipt included), emit retries without
 //! re-reading, range splitting, a short `eth_getLogs` answer completed by block hash, the reorg
 //! rewind (and a transfer it brings back under another log index), the boot rewind, in-process
-//! restarts, the tenant-load hold, failover and the chain-id refusal.
+//! restarts, the tenant-load hold, failover and the chain-id refusal, the registry API and its
+//! project tokens.
 
 mod common;
 
@@ -676,5 +677,85 @@ async fn the_registry_needs_the_token_when_one_is_set() {
     let r = http.get(format!("{api}/watch/count?name=t")).send().await.unwrap();
     assert_eq!(r.status(), 401);
     let r = http.get(format!("{api}/watch/count?name=t")).header("X-Indexer-Token", "s3cret").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+fn sha256_hex(token: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(token.as_bytes()))
+}
+
+#[tokio::test]
+async fn a_project_token_may_only_use_the_watch_routes_of_its_own_tenant() {
+    let (_node, url) = serve(chain(), 103).await;
+    let (ht, hu) = (sha256_hex("tok-t"), sha256_hex("tok-u"));
+    let h = harness(
+        &url,
+        &[
+            ("INDEXER_ADMIN_TOKEN", "s3cret"),
+            ("TENANT_IDS", "0,1"),
+            ("TENANT_0_TOKEN_SHA256", &ht),
+            ("TENANT_1_NAME", "u"),
+            ("TENANT_1_DATABASE_URL", "postgresql://u:p@127.0.0.1:1/db"),
+            ("EVM_TENANT_1_TOKEN_SHA256", &hu),
+        ],
+        &[],
+        true,
+    );
+    let api = serve_api(h.app.clone()).await;
+    let http = reqwest::Client::new();
+    let status = |r: reqwest::Response| r.status().as_u16();
+    let tenant = |b: serde_json::Value| b["tenant"].as_str().map(str::to_string);
+
+    // its own tenant, named or not, on all four /watch routes
+    for q in ["", "?name=t", "?tenant=T"] {
+        let r = http.post(format!("{api}/watch{q}")).header("X-Indexer-Token", "tok-t").json(&serde_json::json!({"deposits": [w(0x12)]})).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{q}");
+        assert_eq!(tenant(r.json().await.unwrap()).as_deref(), Some("t"));
+    }
+    let r = http.post(format!("{api}/watch/bulk")).header("X-Indexer-Token", "tok-t").json(&serde_json::json!({"addresses": [w(0x13)]})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let b: serde_json::Value = http.get(format!("{api}/watch/count")).header("X-Indexer-Token", "tok-t").send().await.unwrap().json().await.unwrap();
+    assert_eq!((b["tenant"].as_str(), b["deposits"].as_u64()), (Some("t"), Some(2)));
+    let r = http.delete(format!("{api}/watch/{}", w(0x13))).header("X-Indexer-Token", "tok-t").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    // the other tenant's token is routed to the other tenant
+    let b: serde_json::Value = http.get(format!("{api}/watch/count")).header("X-Indexer-Token", "tok-u").send().await.unwrap().json().await.unwrap();
+    assert_eq!((b["tenant"].as_str(), b["deposits"].as_u64()), (Some("u"), Some(0)));
+
+    // another tenant (or an unknown one) by ?name= / ?tenant=: 403, and nothing changed
+    for q in ["?name=u", "?tenant=u", "?name=nope"] {
+        let r = http.post(format!("{api}/watch{q}")).header("X-Indexer-Token", "tok-t").json(&serde_json::json!({"deposits": [w(0x14)]})).send().await.unwrap();
+        assert_eq!(status(r), 403, "{q}");
+        let r = http.get(format!("{api}/watch/count{q}")).header("X-Indexer-Token", "tok-t").send().await.unwrap();
+        assert_eq!(status(r), 403, "{q}");
+    }
+    let r = http.post(format!("{api}/watch/bulk?name=u")).header("X-Indexer-Token", "tok-t").json(&serde_json::json!({"addresses": [w(0x14)]})).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = http.delete(format!("{api}/watch/{}?tenant=u", w(0x12))).header("X-Indexer-Token", "tok-t").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(h.app.matcher.len(), 1, "only W12 is watched");
+
+    // any other route: 403
+    let r = http.get(format!("{api}/status")).header("X-Indexer-Token", "tok-t").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = http.get(format!("{api}/health")).header("X-Indexer-Token", "tok-u").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = http.post(format!("{api}/reload")).header("X-Indexer-Token", "tok-t").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+
+    // the admin token is unchanged: any tenant, every route; a wrong token is still 401
+    let b: serde_json::Value = http.get(format!("{api}/watch/count?name=u")).header("X-Indexer-Token", "s3cret").send().await.unwrap().json().await.unwrap();
+    assert_eq!(b["tenant"].as_str(), Some("u"));
+    let b: serde_json::Value = http.get(format!("{api}/watch/count")).header("X-Indexer-Token", "s3cret").send().await.unwrap().json().await.unwrap();
+    assert_eq!(b["tenant"].as_str(), Some("t"), "the default tenant");
+    let r = http.get(format!("{api}/status")).header("X-Indexer-Token", "s3cret").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = http.get(format!("{api}/watch/count")).header("X-Indexer-Token", sha256_hex("tok-t")).send().await.unwrap();
+    assert_eq!(r.status(), 401, "the hash is not the token");
+    let r = http.get(format!("{api}/watch/count")).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    // /status without a token stays open, as before
+    let r = http.get(format!("{api}/status")).send().await.unwrap();
     assert_eq!(r.status(), 200);
 }

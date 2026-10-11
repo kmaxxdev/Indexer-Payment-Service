@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
-# evm-indexer (Rust) — Ethereum / BNB Smart Chain block follower, one image for both chains:
-# EVM_CHAIN=ethereum listens on :21043, EVM_CHAIN=bsc on :21044 (EVM_INDEXER_PORT overrides).
+# evm-indexer (Rust) — EVM block follower, one image for six chains: EVM_CHAIN=ethereum listens on
+# :21043, bsc :21044, polygon :21045, base :21046, arbitrum :21047, optimism :21048
+# (EVM_INDEXER_PORT overrides).
 # INTERNAL ONLY. Build context = repo root:
 #   docker build -f indexers/evm/Dockerfile -t indexer-hub/evm-indexer .
 
@@ -42,9 +43,10 @@ ARG SOURCE_COMMIT=unknown
 LABEL org.opencontainers.image.revision=$SOURCE_COMMIT org.opencontainers.image.source=indexer-hub/indexers/evm
 USER nonroot:nonroot
 # No ENV EVM_INDEXER_PORT here: it would override the per-chain default port.
-EXPOSE 21043 21044
+EXPOSE 21043 21044 21045 21046 21047 21048
 # The port the binary picks: EVM_INDEXER_PORT, else the chain's default.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
-  CMD port="${EVM_INDEXER_PORT:-}"; if [ -z "$port" ]; then if [ "$EVM_CHAIN" = "bsc" ]; then port=21044; else port=21043; fi; fi; \
+  CMD port="${EVM_INDEXER_PORT:-}"; if [ -z "$port" ]; then case "$EVM_CHAIN" in bsc) port=21044;; polygon) port=21045;; \
+      base) port=21046;; arbitrum) port=21047;; optimism) port=21048;; *) port=21043;; esac; fi; \
       wget -qO /dev/null "http://127.0.0.1:$port/health" || exit 1
 ENTRYPOINT ["/bin/sh", "/hub/with-config.sh", "/evm-indexer"]

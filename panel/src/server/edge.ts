@@ -10,6 +10,8 @@ export type EdgeRoute = {
   host: string;
   path_prefix: string;
   strip_prefix: boolean;
+  /** Strip this instead of the whole path_prefix (system routes: /v1/<chain>/watch strips /v1/<chain>). */
+  strip_path?: string;
   upstream: string;
   auth: 'none' | 'token';
   auth_header: string;
@@ -53,72 +55,99 @@ export function usableToken(v: string): boolean {
   return !v.startsWith('*') && !v.endsWith('*') && !/[{}]/.test(v) && v.length >= 8;
 }
 
-export type BuildOptions = { adminListen: string; listen?: string; trustedProxies?: string[] };
+export type BuildOptions = {
+  adminListen: string;
+  publicListen?: string;
+  privateListen?: string;
+  trustedProxies?: string[];
+  /** Generated routes (any host) placed after the host-bound user routes. */
+  system?: EdgeRoute[];
+  /** The public server's catch-all (the panel UI + /api); null = none. */
+  panelUpstream?: string | null;
+};
 
-/**
- * Caddy JSON config. `tokenValues` maps a token id to its plain value; a token route whose tokens
- * are all unknown answers 401 to everyone (fail closed).
- */
-export function buildCaddyConfig(routes: EdgeRoute[], tokenValues: Map<string, string>, opts: BuildOptions): Record<string, unknown> {
-  const out: unknown[] = [
-    { match: [{ path: ['/healthz'] }], handle: [{ handler: 'static_response', status_code: 200, body: 'ok' }], terminal: true },
-  ];
-  for (const r of sortRoutes(routes.filter((x) => x.enabled))) {
-    const match: Record<string, unknown> = {};
-    if (r.host) match.host = [r.host.toLowerCase()];
-    if (r.path_prefix && r.path_prefix !== '/') match.path = [`${r.path_prefix}*`];
-    const sub: unknown[] = [];
-    if (r.allow_ips.length) {
-      sub.push({
-        match: [{ not: [{ client_ip: { ranges: r.allow_ips } }] }],
-        handle: [{ handler: 'static_response', status_code: 403, body: 'forbidden' }],
-        terminal: true,
-      });
-    }
-    if (r.auth === 'token') {
-      const header = r.auth_header || 'X-Hub-Token';
-      const values = r.token_ids.map((id) => tokenValues.get(id)).filter((v): v is string => !!v && usableToken(v));
-      sub.push(
-        values.length
-          ? {
-              match: [{ not: [{ header: { [header]: values } }] }],
-              handle: [{ handler: 'static_response', status_code: 401, body: 'unauthorized' }],
-              terminal: true,
-            }
-          : { handle: [{ handler: 'static_response', status_code: 401, body: 'unauthorized' }], terminal: true },
-      );
-    }
-    const handle: unknown[] = [];
-    if (r.auth === 'token') handle.push({ handler: 'headers', request: { delete: [r.auth_header || 'X-Hub-Token'] } });
-    const strip = stripPrefixOf(r.path_prefix);
-    if (r.strip_prefix && strip) handle.push({ handler: 'rewrite', strip_path_prefix: strip });
-    const up = parseUpstream(r.upstream);
-    handle.push({
-      handler: 'reverse_proxy',
-      upstreams: [{ dial: up.dial }],
-      ...(up.tls ? { transport: { protocol: 'http', tls: {} }, headers: { request: { set: { Host: ['{http.reverse_proxy.upstream.host}'] } } } } : {}),
-    });
-    sub.push({ handle });
-    out.push({
-      ...(Object.keys(match).length ? { match: [match] } : {}),
-      handle: [{ handler: 'subroute', routes: sub }],
+function compileRoute(r: EdgeRoute, tokenValues: Map<string, string>): Record<string, unknown> {
+  const match: Record<string, unknown> = {};
+  if (r.host) match.host = [r.host.toLowerCase()];
+  if (r.path_prefix && r.path_prefix !== '/') match.path = [`${r.path_prefix}*`];
+  const sub: unknown[] = [];
+  if (r.allow_ips.length) {
+    sub.push({
+      match: [{ not: [{ client_ip: { ranges: r.allow_ips } }] }],
+      handle: [{ handler: 'static_response', status_code: 403, body: 'forbidden' }],
       terminal: true,
     });
   }
-  out.push({ handle: [{ handler: 'static_response', status_code: 404, body: 'not found' }], terminal: true });
+  if (r.auth === 'token') {
+    const header = r.auth_header || 'X-Hub-Token';
+    const values = r.token_ids.map((id) => tokenValues.get(id)).filter((v): v is string => !!v && usableToken(v));
+    sub.push(
+      values.length
+        ? {
+            match: [{ not: [{ header: { [header]: values } }] }],
+            handle: [{ handler: 'static_response', status_code: 401, body: 'unauthorized' }],
+            terminal: true,
+          }
+        : { handle: [{ handler: 'static_response', status_code: 401, body: 'unauthorized' }], terminal: true },
+    );
+  }
+  const handle: unknown[] = [];
+  if (r.auth === 'token') handle.push({ handler: 'headers', request: { delete: [r.auth_header || 'X-Hub-Token'] } });
+  const strip = r.strip_path !== undefined ? stripPrefixOf(r.strip_path) : r.strip_prefix ? stripPrefixOf(r.path_prefix) : '';
+  if (strip) handle.push({ handler: 'rewrite', strip_path_prefix: strip });
+  const up = parseUpstream(r.upstream);
+  handle.push({
+    handler: 'reverse_proxy',
+    upstreams: [{ dial: up.dial }],
+    ...(up.tls ? { transport: { protocol: 'http', tls: {} }, headers: { request: { set: { Host: ['{http.reverse_proxy.upstream.host}'] } } } } : {}),
+  });
+  sub.push({ handle });
+  return {
+    ...(Object.keys(match).length ? { match: [match] } : {}),
+    handle: [{ handler: 'subroute', routes: sub }],
+    terminal: true,
+  };
+}
+
+const HEALTHZ = { match: [{ path: ['/healthz'] }], handle: [{ handler: 'static_response', status_code: 200, body: 'ok' }], terminal: true };
+const NOT_FOUND = { handle: [{ handler: 'static_response', status_code: 404, body: 'not found' }], terminal: true };
+/** Prefixes owned by the system routes: anything under them that no system route took is a 404, never the
+ *  panel or a host-less user route (e.g. /v1/ethereum/status). */
+const RESERVED_NOT_FOUND = { match: [{ path: ['/v1/*', '/hooks/*', '/tron-node/*'] }], ...NOT_FOUND };
+
+/**
+ * Caddy JSON config with two servers (docs/PLAN.md, "Edge v2"):
+ * - `public` (:8080, the Coolify domain): /healthz, host-bound user routes, system routes, 404 for the
+ *   rest of /v1/, /hooks/, /tron-node/, host-less user routes, the panel catch-all, 404;
+ * - `private` (:8081, published on HUB_BIND_IP): the same without the panel catch-all.
+ * User routes are sorted longest prefix first. `tokenValues` maps a token id to its plain value; a
+ * token route whose tokens are all unknown answers 401 to everyone (fail closed).
+ */
+export function buildCaddyConfig(routes: EdgeRoute[], tokenValues: Map<string, string>, opts: BuildOptions): Record<string, unknown> {
+  const user = sortRoutes(routes.filter((x) => x.enabled));
+  const common = [
+    HEALTHZ,
+    ...user.filter((r) => r.host).map((r) => compileRoute(r, tokenValues)),
+    ...sortRoutes((opts.system ?? []).filter((x) => x.enabled)).map((r) => compileRoute(r, tokenValues)),
+    ...(opts.system?.length ? [RESERVED_NOT_FOUND] : []),
+    ...user.filter((r) => !r.host).map((r) => compileRoute(r, tokenValues)),
+  ];
+  const panel = opts.panelUpstream ? [{ handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: parseUpstream(opts.panelUpstream).dial }] }], terminal: true }] : [];
+  const server = (listen: string, list: unknown[]) => ({
+    listen: [listen],
+    automatic_https: { disable: true },
+    trusted_proxies: { source: 'static', ranges: opts.trustedProxies ?? TRUSTED_PROXIES },
+    client_ip_headers: ['X-Forwarded-For'],
+    trusted_proxies_strict: 1,
+    routes: list,
+  });
   return {
     admin: { listen: opts.adminListen, config: { persist: true } },
     apps: {
       http: {
         servers: {
-          edge: {
-            listen: [opts.listen ?? ':8080'],
-            automatic_https: { disable: true },
-            trusted_proxies: { source: 'static', ranges: opts.trustedProxies ?? TRUSTED_PROXIES },
-            client_ip_headers: ['X-Forwarded-For'],
-            trusted_proxies_strict: 1,
-            routes: out,
-          },
+          public: server(opts.publicListen ?? ':8080', [...common, ...panel, NOT_FOUND]),
+          private: server(opts.privateListen ?? ':8081', [...common, NOT_FOUND]),
         },
       },
     },

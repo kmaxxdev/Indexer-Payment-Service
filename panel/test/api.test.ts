@@ -98,8 +98,10 @@ test('mode + env overrides reach /internal/env; secrets masked in the detail; re
 
   const env = await internalGet(p.internal, 'tron-indexer', '172.20.0.11');
   assert.equal(env.status, 200);
+  // without projects the tenants layer only unsets (TENANT_IDS and every TENANT_<n>_*): see projects.test.ts
+  const text = (await env.text()).split('\n').filter((l) => !/^unset TENANT_/.test(l)).join('\n');
   assert.equal(
-    await env.text(),
+    text,
     [
       '# indexer-hub overlay for tron-indexer (mode trongrid)',
       "export TRON_API_KEY='grid'\\''key-0000-9999'",
@@ -207,8 +209,9 @@ test('routes + tokens: validation, seeding, apply pushes the Caddy config', asyn
   const rb = (await r.json()) as any;
   assert.equal(rb.apply.ok, true);
   const cfg = p.pushed.at(-1) as any;
-  const routes = cfg.apps.http.servers.edge.routes;
-  assert.equal(routes.length, 7); // healthz + 5 + 404
+  const routes = cfg.apps.http.servers.public.routes;
+  assert.equal(routes.length, 22); // healthz + 5 user (all host-bound) + 13 system + reserved 404 + panel + 404
+  assert.equal(cfg.apps.http.servers.private.routes.length, 21); // no panel catch-all
   assert.ok(JSON.stringify(cfg).includes(created.value));
   assert.equal((await s.call('DELETE', `/api/tokens/${created.token.id}`)).status, 409); // in use
   const ap = (await (await s.call('POST', '/api/routes/apply')).json()) as any;

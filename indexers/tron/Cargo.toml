@@ -27,6 +27,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 subtle = "2"
+sha2 = "0.10"
 
 [dev-dependencies]
 # paused clock for the supervision / retry tests

@@ -35,7 +35,7 @@ export type EnvRow = {
   override: string | null; // the manual override ('' = unset), masked when secret
   effective: string | null; // what the component gets on its next start (null = unset), masked when secret
   secret: boolean;
-  source: 'compose' | 'mode' | 'override';
+  source: 'compose' | 'mode' | 'tenants' | 'override'; // tenants = generated from the Projects page
   description: string | null; // one line, for keys the panel knows
 };
 
@@ -96,3 +96,96 @@ export type ApplyResult = { ok: boolean; at: string | null; error: string | null
 export type Token = { id: string; name: string; source: 'panel' | 'env'; createdAt: string | null; last4: string | null; usedBy: string[] };
 export type User = { login: string; createdAt: string | null; lastLoginAt: string | null; disabled: boolean; sessions: number };
 export type AuditEntry = { id: string; at: string; user: string | null; ip: string | null; action: string; target: string | null; detail: string | null };
+
+// ── v2: projects (docs/PLAN.md, "v2 contract") ──
+export type ChainId = 'tron' | 'solana' | 'ton' | 'ethereum' | 'bsc' | 'polygon' | 'base' | 'arbitrum' | 'optimism';
+
+export type ProjectChain = {
+  chain: ChainId;
+  component: string; // indexer component id, e.g. "tron-indexer"
+  enabled: boolean;
+  tenantId: number | null; // null = never configured for this chain
+  databaseUrl: string | null; // masked ("postgres://••••last4"), null = not set
+  sql: string; // the indexer's cold-load query
+  walletsSql: string; // the panel's wallets query (columns: address, created_at, label, status)
+  stream: string; // "<chain>:deposits:<slug>"
+  pending: boolean; // changed since the indexer last started
+};
+export type ProjectChainInput = {
+  enabled?: boolean;
+  tenantId?: number | null; // only while the chain has no tenant id yet
+  databaseUrl?: string | null; // plain; null = keep, '' = clear
+  sql?: string;
+  walletsSql?: string;
+  stream?: string;
+};
+
+export type ProjectSummary = {
+  slug: string;
+  name: string;
+  enabled: boolean;
+  createdAt: string;
+  tokenLast4: string | null;
+  chains: { chain: ChainId; enabled: boolean }[]; // configured chains only
+  deposits24h: number; // from the recorder
+};
+export type ProjectDetail = ProjectSummary & {
+  chainsDetail: ProjectChain[]; // all nine chains, in the order of ChainId above
+  dragonflyUser: string;
+  pending: string[]; // component ids waiting for "Apply"
+};
+export type ProjectCreated = { project: ProjectDetail; credentials: { token: string; dragonflyPassword: string } };
+
+export type ChainTest = { ok: boolean; watched: number | null; wallets: number | null; error: string | null; ms: number };
+
+export type ConnectInfo = {
+  // .env text for the project's payments service; secrets as placeholders <PROJECT_TOKEN>, <DRAGONFLY_PASSWORD>
+  private: string; // 10.0.5.1 (same server)
+  public: string | null; // https://hub.<domain> (null when HUB_PUBLIC_HOST is unset); no Dragonfly line
+  notes: string[];
+};
+
+export type Wallet = { address: string; createdAt: string | null; label: string | null; status: string | null };
+export type WalletPage = { chain: ChainId; total: number | null; items: Wallet[]; error: string | null };
+
+export type Deposit = {
+  id: number; // recorder row id (paging cursor)
+  chain: ChainId;
+  tenant: string;
+  txid: string;
+  logIndex: string;
+  to: string;
+  from: string;
+  asset: string;
+  contract: string;
+  amountRaw: string;
+  decimals: number | null;
+  block: string;
+  blockTsMs: number | null;
+  recordedAt: string;
+};
+export type DepositPage = { items: Deposit[]; nextBefore: number | null };
+
+export type ChainStats = {
+  chain: ChainId;
+  wallets: number | null; // from the project's Postgres (wallets_sql)
+  wallets24h: number | null;
+  deposits24h: number; // from the recorder
+  deposits7d: number;
+  watched: Record<string, number> | null; // the indexer's /watch/count for this tenant
+  error: string | null;
+};
+export type ProjectStats = { chains: ChainStats[]; recorder: { ok: boolean; lastAt: string | null; error: string | null } };
+
+// GET /api/apply → ApplyPending; POST /api/apply {components?} → ProjectsApplyResult (a component that
+// could not be restarted, e.g. not running or switched off, is in `failed` and stays pending)
+export type ApplyPending = { pending: string[] };
+export type ProjectsApplyResult = { restarted: string[]; failed: { component: string; error: string }[] };
+// GET /api/routes → RoutesList (`system`: generated, read-only, ids "sys:…", updated_at '')
+export type RoutesList = {
+  routes: Route[];
+  system: Route[];
+  upstreams: string[];
+  lastApply: (ApplyResult & { dirty: boolean }) | null;
+  warnings: string[];
+};

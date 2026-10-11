@@ -84,6 +84,52 @@ const MIGRATIONS: string[] = [
   `,
   // 2: enabled_set = 0 → the row does not decide on/off (a mode saved before any switch)
   `ALTER TABLE component_state ADD COLUMN enabled_set INTEGER NOT NULL DEFAULT 1;`,
+  // 3: v2 projects (tenants), their chains, and the deposits the recorder saw on hub:deposits
+  `
+  CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    token_hash TEXT,
+    token_last4 TEXT,
+    created_at TEXT NOT NULL,
+    created_by TEXT
+  );
+  CREATE TABLE IF NOT EXISTS project_chains (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    chain TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    tenant_id INTEGER,
+    database_url_enc TEXT,
+    sql TEXT,
+    wallets_sql TEXT,
+    stream TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (project_id, chain),
+    UNIQUE (chain, tenant_id)
+  );
+  CREATE TABLE IF NOT EXISTS deposits (
+    id INTEGER PRIMARY KEY,
+    chain TEXT NOT NULL,
+    tenant TEXT NOT NULL,
+    txid TEXT NOT NULL,
+    log_index TEXT NOT NULL,
+    to_addr TEXT NOT NULL,
+    from_addr TEXT NOT NULL DEFAULT '',
+    asset TEXT NOT NULL DEFAULT '',
+    contract TEXT NOT NULL DEFAULT '',
+    amount_raw TEXT NOT NULL DEFAULT '',
+    decimals INTEGER,
+    block TEXT NOT NULL DEFAULT '',
+    block_ts_ms INTEGER,
+    stream_id TEXT,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (chain, tenant, txid, log_index, to_addr)
+  );
+  CREATE INDEX IF NOT EXISTS deposits_tenant_id ON deposits(tenant, id);
+  CREATE INDEX IF NOT EXISTS deposits_tenant_recorded ON deposits(tenant, recorded_at);
+  `,
 ];
 
 export function openDb(file: string): DB {

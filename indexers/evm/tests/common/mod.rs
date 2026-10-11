@@ -441,8 +441,8 @@ pub struct Harness {
     pub cursor: Arc<FakeCursor>,
 }
 
-/// An App on the mock node with one tenant `t` (lazy, unreachable DB unless `db_url` is given),
-/// watching `watched`. `loaded` = whether the tenant's addresses count as loaded.
+/// An App on the mock node with one tenant `t` (lazy, unreachable DB unless `db_url` is given;
+/// `extra` may list more, every one gets a Tenant), `watched` by tenant 0. `loaded` = whether the tenant's addresses count as loaded.
 pub fn harness(url: &str, extra: &[(&str, &str)], watched: &[String], loaded: bool) -> Harness {
     harness_with_store(url, extra, watched, loaded, Arc::new(MemBalanceStore::default()))
 }
@@ -462,10 +462,10 @@ pub fn harness_with_store(url: &str, extra: &[(&str, &str)], watched: &[String],
     let provider = RpcProvider::from_parts(&cfg.rpc_urls, cfg.chain_id, None, Duration::from_millis(50), Duration::from_secs(5), stats).unwrap();
     let matcher = Matcher::new();
     matcher.load_deposits(watched.iter().map(|a| evm::parse_addr(a).unwrap()), 0);
-    let tenant = Arc::new(Tenant::new(0, &cfg.tenants[0], loaded).unwrap());
+    let tenants = cfg.tenants.iter().enumerate().map(|(i, tc)| Arc::new(Tenant::new(i, tc, loaded).unwrap())).collect();
     let sink = Arc::new(FakeSink::default());
     let cursor = Arc::new(FakeCursor::default());
-    let app = Arc::new(App::new(cfg, provider, sink.clone(), cursor.clone(), matcher, vec![tenant]).with_balance_store(store));
+    let app = Arc::new(App::new(cfg, provider, sink.clone(), cursor.clone(), matcher, tenants).with_balance_store(store));
     Harness { app, sink, cursor }
 }
 

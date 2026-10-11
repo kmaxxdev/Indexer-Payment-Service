@@ -66,7 +66,7 @@ async fn detects_and_emits_a_real_usdt_deposit() {
     let mut con = redis.clone();
     let stream = "tron:deposits:test";
     let before: usize = redis::cmd("XLEN").arg(stream).query_async(&mut con).await.unwrap_or(0);
-    emit::emit(&redis, stream, "test", &d).await.expect("emit");
+    emit::emit(&redis, stream, "test", &d, None).await.expect("emit");
     let after: usize = redis::cmd("XLEN").arg(stream).query_async(&mut con).await.unwrap_or(0);
     assert_eq!(after, before + 1, "exactly one new stream message");
     println!("OK: detected + emitted to {stream} (xlen {before} -> {after})");

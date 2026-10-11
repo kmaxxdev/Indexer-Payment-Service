@@ -12,6 +12,8 @@ import TronNodePage from './pages/TronNode';
 import RoutesPage from './pages/Routes';
 import TokensPage from './pages/Tokens';
 import UsersPage from './pages/Users';
+import ProjectsPage from './pages/Projects';
+import ProjectPage from './pages/Project';
 import NotFound from './pages/NotFound';
 
 applyTheme();
@@ -24,6 +26,8 @@ render(
       <Route path="/" component={Shell}>
         <Route path="/" component={Overview} />
         <Route path="/c/:id" component={ComponentPage} />
+        <Route path="/projects" component={ProjectsPage} />
+        <Route path="/projects/:slug" component={ProjectPage} />
         <Route path="/node/tron" component={TronNodePage} />
         <Route path="/routes" component={RoutesPage} />
         <Route path="/tokens" component={TokensPage} />

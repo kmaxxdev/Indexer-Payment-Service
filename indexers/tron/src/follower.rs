@@ -152,7 +152,7 @@ async fn emit_deposits(app: &App, deposits: &[(Deposit, u64)], block: u64) -> bo
                 stream = %tenant.stream,
                 "deposit matched → emitting"
             );
-            if let Err(e) = emit::emit(&app.redis, &tenant.stream, &tenant.name, d).await {
+            if let Err(e) = emit::emit(&app.redis, &tenant.stream, &tenant.name, d, app.cfg.hub.as_ref()).await {
                 tracing::warn!(
                     tenant = %tenant.name, txid = %d.txid, block,
                     "emit failed: {e} — stalling block"
@@ -324,7 +324,7 @@ async fn scan_blocks(
             // Restrict matching to this tenant's fresh addresses only.
             let deposits = match_block_with(app, &block, &infos, b, head, |a| if set.contains(a) { bit } else { 0 });
             for (d, _mask) in &deposits {
-                match emit::emit(&app.redis, &tenant.stream, &tenant.name, d).await {
+                match emit::emit(&app.redis, &tenant.stream, &tenant.name, d, app.cfg.hub.as_ref()).await {
                     Ok(()) => {
                         out.found += 1;
                         tracing::info!(

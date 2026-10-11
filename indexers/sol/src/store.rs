@@ -7,6 +7,7 @@
 //!
 //! Keys (`<net>` = "solana"):
 //!   <tenant stream>                   XADD target of one tenant (`solana:deposits:<name>` by default)
+//!   <HUB_DEPOSITS_STREAM>             optional copy of every tenant entry (MAXLEN ~), same MULTI/EXEC
 //!   `<net>:seen:<txid>:<log_index>`  emitted marker of tenant id 0 (the pre-tenant key, kept so
 //!                                     the single-tenant deployment re-emits nothing), 7 d TTL,
 //!                                     written AFTER the XADD
@@ -28,6 +29,7 @@
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 
+use crate::config::HubCfg;
 use crate::detect::Walk;
 
 pub const SEEN_TTL_SECS: u64 = 604_800;
@@ -79,12 +81,9 @@ pub async fn mark_seen(redis: &ConnectionManager, net: &str, ns: Option<&str>, t
     Ok(())
 }
 
-/// XADD the deposit to `stream` with the flat field set shared with tron-indexer.
-pub async fn emit(redis: &ConnectionManager, stream: &str, tenant: &str, net: &str, d: &Deposit) -> anyhow::Result<String> {
-    let mut con = redis.clone();
-    let mut cmd = redis::cmd("XADD");
-    cmd.arg(stream).arg("*");
-    for (k, v) in [
+/// The flat stream field set shared with tron-indexer, in order.
+pub fn fields(tenant: &str, net: &str, d: &Deposit) -> Vec<(&'static str, String)> {
+    vec![
         ("tenant", tenant.to_string()),
         ("network", net.to_string()),
         ("asset", d.asset.clone()),
@@ -98,10 +97,44 @@ pub async fn emit(redis: &ConnectionManager, stream: &str, tenant: &str, net: &s
         ("decimals", d.decimals.to_string()),
         ("confirmations", d.confirmations.to_string()),
         ("block_ts_ms", d.block_ts_ms.to_string()),
-    ] {
-        cmd.arg(k).arg(v);
+    ]
+}
+
+/// `XADD <stream> [MAXLEN ~ n] * k v …`
+pub fn xadd(stream: &str, maxlen: Option<u64>, fields: &[(&'static str, String)]) -> redis::Cmd {
+    let mut cmd = redis::cmd("XADD");
+    cmd.arg(stream);
+    if let Some(n) = maxlen {
+        cmd.arg("MAXLEN").arg("~").arg(n);
     }
-    let id: String = cmd.query_async(&mut con).await?;
+    cmd.arg("*");
+    for (k, v) in fields {
+        cmd.arg(*k).arg(v);
+    }
+    cmd
+}
+
+/// MULTI, the tenant XADD, the capped hub XADD, EXEC.
+pub fn hub_pipeline(stream: &str, hub: &HubCfg, fields: &[(&'static str, String)]) -> redis::Pipeline {
+    let mut p = redis::pipe();
+    p.atomic().add_command(xadd(stream, None, fields)).add_command(xadd(&hub.stream, Some(hub.maxlen), fields));
+    p
+}
+
+/// XADD the deposit to `stream` with the flat field set shared with tron-indexer; returns the
+/// tenant stream's entry id. With `hub` (`HUB_DEPOSITS_STREAM`) the same entry also goes to the hub
+/// stream, capped, in one MULTI/EXEC: any failure fails the emit like the tenant write alone, so the
+/// deposit stays unmarked and is emitted again (the panel dedupes the hub copy).
+pub async fn emit(redis: &ConnectionManager, stream: &str, tenant: &str, net: &str, d: &Deposit, hub: Option<&HubCfg>) -> anyhow::Result<String> {
+    let mut con = redis.clone();
+    let fields = fields(tenant, net, d);
+    let id: String = match hub {
+        None => xadd(stream, None, &fields).query_async(&mut con).await?,
+        Some(h) => {
+            let (id, _hub_id): (String, String) = hub_pipeline(stream, h, &fields).query_async(&mut con).await?;
+            id
+        }
+    };
     Ok(id)
 }
 
@@ -247,7 +280,93 @@ pub async fn skipped_count(redis: &ConnectionManager, net: &str) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::seen_key;
+    use super::*;
+
+    fn args(cmd: &redis::Cmd) -> Vec<String> {
+        cmd.args_iter()
+            .map(|a| match a {
+                redis::Arg::Simple(b) => String::from_utf8_lossy(b).into_owned(),
+                redis::Arg::Cursor => "<cursor>".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_tenant_xadd_is_unchanged_and_the_hub_copy_is_capped() {
+        let d = Deposit {
+            asset: "USDC".into(),
+            contract: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into(),
+            txid: "sig".into(),
+            log_index: 4000,
+            block: 7,
+            to: "to".into(),
+            from: "from".into(),
+            amount_raw: "1".into(),
+            decimals: 6,
+            confirmations: 32,
+            block_ts_ms: 9,
+        };
+        let f = fields("zenith", "solana", &d);
+        let tail = ["tenant", "zenith", "network", "solana", "asset", "USDC", "contract", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "txid", "sig", "log_index", "4000", "block", "7", "to", "to", "from", "from", "amount_raw", "1", "decimals", "6", "confirmations", "32", "block_ts_ms", "9"];
+        let mut plain = vec!["XADD", "solana:deposits:zenith", "*"];
+        plain.extend(tail);
+        assert_eq!(args(&xadd("solana:deposits:zenith", None, &f)), plain);
+        let mut capped = vec!["XADD", "hub:deposits", "MAXLEN", "~", "1000000", "*"];
+        capped.extend(tail);
+        assert_eq!(args(&xadd("hub:deposits", Some(1_000_000), &f)), capped);
+        let hub = HubCfg { stream: "hub:deposits".into(), maxlen: 5 };
+        let packed = String::from_utf8(hub_pipeline("solana:deposits:zenith", &hub, &f).get_packed_pipeline()).unwrap();
+        let order: Vec<usize> = ["MULTI", "solana:deposits:zenith", "hub:deposits", "EXEC"].iter().map(|w| packed.find(w).unwrap()).collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{packed}");
+    }
+
+    /// Against a throwaway Dragonfly: `HUB_TEST_DRAGONFLY_URL=redis://127.0.0.1:<port> cargo test -- --ignored hub_copy`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway Dragonfly at HUB_TEST_DRAGONFLY_URL"]
+    async fn hub_copy_is_written_with_the_tenant_entry_and_fails_with_it() {
+        let url = std::env::var("HUB_TEST_DRAGONFLY_URL").expect("HUB_TEST_DRAGONFLY_URL");
+        let redis = redis::Client::open(url).unwrap().get_connection_manager().await.expect("connect");
+        let mut con = redis.clone();
+        let run = format!("hubtest{}", std::process::id());
+        let tenant_stream = format!("{run}:solana:deposits:zenith");
+        let d = Deposit {
+            asset: "USDT".into(),
+            contract: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB".into(),
+            txid: "5sig".into(),
+            log_index: 4001,
+            block: 300_000_000,
+            to: "owner".into(),
+            from: "payer".into(),
+            amount_raw: "2500000".into(),
+            decimals: 6,
+            confirmations: 32,
+            block_ts_ms: 1_760_000_000_000,
+        };
+        let entries = |key: String| {
+            let mut con = redis.clone();
+            async move {
+                let v: redis::streams::StreamRangeReply = redis::cmd("XRANGE").arg(&key).arg("-").arg("+").query_async(&mut con).await.unwrap();
+                v.ids.into_iter().map(|e| (e.id, e.map.into_iter().map(|(k, v)| (k, redis::from_redis_value::<String>(&v).unwrap())).collect::<std::collections::BTreeMap<_, _>>())).collect::<Vec<_>>()
+            }
+        };
+        // off: exactly the old single XADD
+        let id = emit(&redis, &tenant_stream, "zenith", "solana", &d, None).await.unwrap();
+        let t = entries(tenant_stream.clone()).await;
+        assert_eq!((t.len(), t[0].0.as_str()), (1, id.as_str()));
+        // on: the same fields in both streams; the tenant entry's id is returned
+        let hub = HubCfg { stream: format!("{run}:hub:deposits"), maxlen: 1_000_000 };
+        let id = emit(&redis, &tenant_stream, "zenith", "solana", &d, Some(&hub)).await.unwrap();
+        let t = entries(tenant_stream.clone()).await;
+        let h = entries(hub.stream.clone()).await;
+        assert_eq!((t.len(), h.len(), t[1].0.as_str()), (2, 1, id.as_str()));
+        assert_eq!(t[1].1, h[0].1);
+        assert_eq!((h[0].1["tenant"].as_str(), h[0].1["network"].as_str()), ("zenith", "solana"));
+        // a failing hub write fails the emit (the deposit stays unmarked and is emitted again)
+        let broken = HubCfg { stream: format!("{run}:hub:broken"), maxlen: 10 };
+        let _: () = redis::cmd("SET").arg(&broken.stream).arg("x").query_async(&mut con).await.unwrap();
+        assert!(emit(&redis, &tenant_stream, "zenith", "solana", &d, Some(&broken)).await.is_err());
+        let _: () = redis::cmd("DEL").arg(&tenant_stream).arg(&hub.stream).arg(&broken.stream).query_async(&mut con).await.unwrap();
+    }
 
     #[test]
     fn tenant_0_keeps_the_pre_tenant_marker_the_others_are_namespaced() {

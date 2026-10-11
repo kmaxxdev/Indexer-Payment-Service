@@ -1,4 +1,5 @@
-//! EVM deposit indexer (library), multi-tenant — one instance per chain (`EVM_CHAIN=ethereum|bsc`).
+//! EVM deposit indexer (library), multi-tenant — one instance per chain
+//! (`EVM_CHAIN=ethereum|bsc|polygon|base|arbitrum|optimism`).
 //!
 //! Follows final blocks over JSON-RPC, matches every native value transfer and every Transfer of
 //! the configured tokens against a watched-address set held in memory (one map for ALL tenants),
@@ -15,11 +16,16 @@
 //!    and writes nothing there.
 //!  - Redis/Dragonfly (`DRAGONFLY_URL`, the indexer's OWN) holds the follower cursor
 //!    (`evm:<chain>:cursor`), the balances-mode baselines (`evm:<chain>:bal:block`,
-//!    `evm:<chain>:bal`) and every tenant's output stream. Projects connect here to read.
+//!    `evm:<chain>:bal`), every tenant's output stream and the optional hub copy
+//!    (HUB_DEPOSITS_STREAM). Projects connect here to read.
 //!
-//! Native deposits: EVM_NATIVE_MODE=blocks reads every block (the cost grows with the chain);
-//! balances (the BSC default, `balances.rs`) reads the watched deposit addresses' balances each
-//! round and only the blocks where one changed (the cost grows with the watched set).
+//! Native deposits: EVM_NATIVE_MODE=blocks (the Ethereum default) reads every block (the cost grows
+//! with the chain); balances (every other chain's default, `balances.rs`) reads the watched deposit
+//! addresses' balances each round and only the blocks where one changed (the cost grows with the
+//! watched set).
+//!
+//! Registry access: INDEXER_ADMIN_TOKEN may do everything; a project token (its sha256 is
+//! `TENANT_<id>_TOKEN_SHA256`) only the `/watch` routes of its own tenant.
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -36,8 +42,9 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
 pub mod balances;
 pub mod balstore;
@@ -76,6 +83,8 @@ pub struct Tenant {
     pub sql: String,
     pub stream: String,
     pub pg: PgPool,
+    /// sha256 of the project token that may use this tenant's `/watch` routes.
+    pub token_sha256: Option<[u8; 32]>,
     /// Whether this tenant's watched set has been loaded from its DB at least once (the query ran
     /// without error). While any tenant is not loaded, the follower reads on from where it
     /// resumed at boot (the boot rewind's start) only as far as the recent window reaches back, and
@@ -98,6 +107,7 @@ impl Tenant {
             sql: tc.sql.clone(),
             stream: tc.stream.clone(),
             pg,
+            token_sha256: tc.token_sha256,
             loaded: AtomicBool::new(loaded),
         })
     }
@@ -458,7 +468,7 @@ pub async fn run() -> anyhow::Result<()> {
         .get_connection_manager_with_config(redis_cfg)
         .await
         .context("connect dragonfly")?;
-    let sink: Arc<dyn DepositSink> = Arc::new(emit::RedisSink::new(redis.clone()));
+    let sink: Arc<dyn DepositSink> = Arc::new(emit::RedisSink::new(redis.clone()).with_hub(cfg.hub_stream.clone(), cfg.hub_maxlen));
     let cursor: Arc<dyn CursorStore> = Arc::new(state::RedisCursor::new(redis.clone(), cfg.cursor_key()));
     let bal_store: Arc<dyn BalanceStore> = Arc::new(balstore::RedisBalanceStore::new(redis, cfg.balance_keys()));
     let matcher = Matcher::new();
@@ -493,7 +503,10 @@ pub async fn run() -> anyhow::Result<()> {
     let app = Arc::new(App::new(cfg, provider, sink, cursor, matcher, tenants).with_balance_store(bal_store));
 
     if app.cfg.admin_token.is_none() {
-        tracing::warn!("INDEXER_ADMIN_TOKEN is not set — the registry API (/watch, /reload) only accepts loopback callers");
+        tracing::warn!("INDEXER_ADMIN_TOKEN is not set — the registry API (/watch, /reload) only accepts loopback callers (and project tokens)");
+    }
+    if let Some(h) = &app.cfg.hub_stream {
+        tracing::info!(stream = %h, maxlen = app.cfg.hub_maxlen, "every deposit is also written to the hub stream");
     }
 
     // The follower is supervised: if it ever ends (error, panic) it is restarted with backoff, and
@@ -733,7 +746,10 @@ async fn load_until_loaded(app: Arc<App>, idx: usize) {
 
 /// 200 while the follower is following and keeping up; 503 (with the reason) when it is not
 /// running, has never seen the head, or the head / cursor went stale (`EVM_HEALTH_STALE_SECS`).
-async fn health(State(app): State<Arc<App>>) -> Response {
+async fn health(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    if let Some(deny) = refuse_project_token(&app, &headers, peer.ip()) {
+        return deny;
+    }
     let l = app.liveness();
     match verdict(&app, &l, now_ms()) {
         Ok(()) => reply(StatusCode::OK, json!({"status": "ok", "follower": phase_name(l.phase), "head_block": l.head, "last_block": l.last_block})),
@@ -762,7 +778,10 @@ fn verdict(app: &App, l: &Liveness, now: u64) -> Result<(), String> {
     Ok(())
 }
 
-async fn status(State(app): State<Arc<App>>) -> Json<Value> {
+async fn status(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    if let Some(deny) = refuse_project_token(&app, &headers, peer.ip()) {
+        return deny;
+    }
     let l = app.liveness();
     let now = now_ms();
     let (head, last) = (l.head, l.last_block);
@@ -826,7 +845,9 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
         "tenants": app.tenants.iter().map(|t| json!({
             "id": t.id, "name": t.name, "stream": t.stream, "loaded": t.loaded.load(Ordering::Relaxed),
         })).collect::<Vec<_>>(),
+        "hub_stream": app.cfg.hub_stream,
     }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -944,10 +965,7 @@ async fn watch(
     Query(q): Query<TenantQuery>,
     Json(req): Json<WatchReq>,
 ) -> Response {
-    if let Some(deny) = admin_guard(&app, &headers, peer.ip()) {
-        return deny;
-    }
-    let idx = match resolve_tenant(&app, q.tenant()) {
+    let idx = match watch_tenant(&app, &headers, peer.ip(), q.tenant()) {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -991,10 +1009,7 @@ async fn watch_bulk(
     Query(q): Query<TenantQuery>,
     Json(req): Json<BulkReq>,
 ) -> Response {
-    if let Some(deny) = admin_guard(&app, &headers, peer.ip()) {
-        return deny;
-    }
-    let idx = match resolve_tenant(&app, q.tenant()) {
+    let idx = match watch_tenant(&app, &headers, peer.ip(), q.tenant()) {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -1023,10 +1038,7 @@ async fn watch_count(
     headers: HeaderMap,
     Query(q): Query<TenantQuery>,
 ) -> Response {
-    if let Some(deny) = admin_guard(&app, &headers, peer.ip()) {
-        return deny;
-    }
-    let idx = match resolve_tenant(&app, q.tenant()) {
+    let idx = match watch_tenant(&app, &headers, peer.ip(), q.tenant()) {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -1050,10 +1062,7 @@ async fn unwatch(
     Query(q): Query<TenantQuery>,
     Path(address): Path<String>,
 ) -> Response {
-    if let Some(deny) = admin_guard(&app, &headers, peer.ip()) {
-        return deny;
-    }
-    let idx = match resolve_tenant(&app, q.tenant()) {
+    let idx = match watch_tenant(&app, &headers, peer.ip(), q.tenant()) {
         Ok(i) => i,
         Err(r) => return r,
     };
@@ -1105,16 +1114,88 @@ fn registry_allowed(token: Option<&str>, presented: Option<&str>, peer: IpAddr) 
     }
 }
 
-/// Returns a 401 response when `registry_allowed` refuses the request; None (allowed) otherwise.
-fn admin_guard(app: &App, headers: &HeaderMap, peer: IpAddr) -> Option<Response> {
+/// Who is calling the registry API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// INDEXER_ADMIN_TOKEN (or loopback without one): every route, any tenant.
+    Admin,
+    /// A project token: the `/watch` routes of this tenant (index into `App.tenants`) only.
+    Tenant(usize),
+}
+
+/// The tenant whose token hash `presented` hashes to. Every configured hash is compared in
+/// constant time, with no early exit on a match (the hashes are unique, so at most one matches).
+pub fn tenant_of_token(hashes: &[Option<[u8; 32]>], presented: &str) -> Option<usize> {
+    let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+    let mut found = 0u64;
+    let mut any = Choice::from(0);
+    for (i, h) in hashes.iter().enumerate() {
+        // whether a tenant has a hash at all is configuration, not a secret
+        let Some(h) = h else { continue };
+        let eq = digest.ct_eq(h);
+        found.conditional_assign(&(i as u64), eq);
+        any |= eq;
+    }
+    bool::from(any).then_some(found as usize)
+}
+
+/// Classify a request: the admin token, else a project token, else (no admin token set) a
+/// loopback caller as admin. None: refused.
+pub fn caller(admin: Option<&str>, hashes: &[Option<[u8; 32]>], presented: Option<&str>, peer: IpAddr) -> Option<Caller> {
+    if let (Some(t), Some(p)) = (admin, presented) {
+        if ct_eq(p, t) {
+            return Some(Caller::Admin);
+        }
+    }
+    if let Some(i) = presented.and_then(|p| tenant_of_token(hashes, p)) {
+        return Some(Caller::Tenant(i));
+    }
+    (admin.is_none() && registry_allowed(None, None, peer)).then_some(Caller::Admin)
+}
+
+fn caller_of(app: &App, headers: &HeaderMap, peer: IpAddr) -> Option<Caller> {
     let presented = headers.get("x-indexer-token").and_then(|h| h.to_str().ok());
-    if registry_allowed(app.cfg.admin_token.as_deref(), presented, peer) {
-        return None;
-    }
+    let hashes: Vec<Option<[u8; 32]>> = app.tenants.iter().map(|t| t.token_sha256).collect();
+    caller(app.cfg.admin_token.as_deref(), &hashes, presented, peer)
+}
+
+fn unauthorized(app: &App, peer: IpAddr) -> Response {
     if app.cfg.admin_token.is_none() {
-        tracing::warn!(%peer, "registry call refused: INDEXER_ADMIN_TOKEN is not set, so only loopback callers are allowed");
+        tracing::warn!(%peer, "registry call refused: INDEXER_ADMIN_TOKEN is not set, so only loopback callers (and project tokens) are allowed");
     }
-    Some(reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})))
+    reply(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}))
+}
+
+fn forbidden() -> Response {
+    reply(StatusCode::FORBIDDEN, json!({"error": "forbidden: a project token may only use the /watch routes of its own tenant"}))
+}
+
+/// The admin-only routes (`/reload`): 401 for an unknown caller, 403 for a project token.
+fn admin_guard(app: &App, headers: &HeaderMap, peer: IpAddr) -> Option<Response> {
+    match caller_of(app, headers, peer) {
+        Some(Caller::Admin) => None,
+        Some(Caller::Tenant(_)) => Some(forbidden()),
+        None => Some(unauthorized(app, peer)),
+    }
+}
+
+/// The open routes (`/health`, `/status`) stay open, but not to a project token.
+fn refuse_project_token(app: &App, headers: &HeaderMap, peer: IpAddr) -> Option<Response> {
+    matches!(caller_of(app, headers, peer), Some(Caller::Tenant(_))).then(forbidden)
+}
+
+/// The `/watch` routes: the tenant they act on. Admin: `?name=` (or the default); a project
+/// token: its own tenant, and 403 when `?name=` / `?tenant=` names any other.
+#[allow(clippy::result_large_err)]
+fn watch_tenant(app: &App, headers: &HeaderMap, peer: IpAddr, name: Option<&str>) -> Result<usize, Response> {
+    match caller_of(app, headers, peer) {
+        None => Err(unauthorized(app, peer)),
+        Some(Caller::Admin) => resolve_tenant(app, name),
+        Some(Caller::Tenant(i)) => match name {
+            Some(n) if !n.eq_ignore_ascii_case(&app.tenants[i].name) => Err(forbidden()),
+            _ => Ok(i),
+        },
+    }
 }
 
 fn reply(code: StatusCode, body: Value) -> Response {
@@ -1220,5 +1301,29 @@ mod tests {
         assert!(!registry_allowed(Some("s3cret"), Some("s3cret!"), lan));
         assert!(!registry_allowed(Some("s3cret"), None, lo));
         assert!(!registry_allowed(Some("s3cret"), Some(""), lo));
+    }
+
+    fn sha(token: &str) -> [u8; 32] {
+        Sha256::digest(token.as_bytes()).into()
+    }
+
+    #[test]
+    fn a_project_token_is_its_tenant_and_the_admin_token_stays_admin() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "10.0.0.7".parse().unwrap();
+        let hashes = [Some(sha("zenith-tok")), None, Some(sha("polaris-tok"))];
+        assert_eq!(caller(Some("s3cret"), &hashes, Some("s3cret"), lan), Some(Caller::Admin));
+        assert_eq!(caller(Some("s3cret"), &hashes, Some("zenith-tok"), lan), Some(Caller::Tenant(0)));
+        assert_eq!(caller(Some("s3cret"), &hashes, Some("polaris-tok"), lo), Some(Caller::Tenant(2)), "loopback does not widen a project token");
+        assert_eq!(caller(Some("s3cret"), &hashes, Some("other"), lan), None);
+        assert_eq!(caller(Some("s3cret"), &hashes, None, lo), None);
+        // no admin token: loopback is admin, a project token still works from anywhere
+        assert_eq!(caller(None, &hashes, None, lo), Some(Caller::Admin));
+        assert_eq!(caller(None, &hashes, Some("polaris-tok"), lan), Some(Caller::Tenant(2)));
+        assert_eq!(caller(None, &hashes, Some("polaris-tok"), lo), Some(Caller::Tenant(2)));
+        assert_eq!(caller(None, &hashes, Some("x"), lan), None);
+        // the hash itself is not a token
+        assert_eq!(tenant_of_token(&hashes, &hex::encode(sha("zenith-tok"))), None);
+        assert_eq!(tenant_of_token(&[None, None], "zenith-tok"), None);
     }
 }

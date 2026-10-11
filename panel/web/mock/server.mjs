@@ -1,6 +1,7 @@
 // Throwaway mock of the panel API (docs/PLAN.md shapes) for clicking through the UI without the real
 // server. Serves ../dist as an SPA and /api from memory. Login: any login, password "hub".
 //   pnpm build && node mock/server.mjs   →  http://127.0.0.1:8099
+//   or, with hot reload: node mock/server.mjs & HUB_API_URL=http://127.0.0.1:8099 pnpm dev  →  http://127.0.0.1:5173
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
@@ -35,10 +36,20 @@ const comps = [
   mk('tron-indexer', 'TRON indexer', 'indexer', { mode: 'own' }),
   mk('ton-indexer', 'TON indexer', 'indexer', { mode: 'tonapi' }),
   mk('sol-indexer', 'Solana indexer', 'indexer', { mode: 'helius', health: { ok: false, summary: 'helius: 401 unauthorized' } }),
-  mk('ethereum-indexer', 'Ethereum indexer', 'indexer', { mode: 'quicknode' }),
-  mk('bsc-indexer', 'BNB Chain indexer', 'indexer', { enabled: false, container: { id: 'x', name: 'x', state: 'exited', health: null, startedAt: ago(99999), image: 'indexer-hub/evm', restartCount: 0, version: null }, stats: null, health: null }),
+  ...[
+    ['ethereum', 'Ethereum', 'quicknode'],
+    ['bsc', 'BNB Chain', 'quicknode'],
+    ['polygon', 'Polygon', 'alchemy'],
+    ['base', 'Base', 'alchemy'],
+    ['arbitrum', 'Arbitrum', 'alchemy'],
+    ['optimism', 'Optimism', null],
+  ].map(([c, l, mode]) =>
+    c === 'optimism'
+      ? mk(`${c}-indexer`, `${l} indexer`, 'indexer', { enabled: false, mode, container: { id: 'x', name: 'x', state: 'exited', health: null, startedAt: ago(99999), image: 'indexer-hub/evm', restartCount: 0, version: null }, stats: null, health: null })
+      : mk(`${c}-indexer`, `${l} indexer`, 'indexer', { mode, container: { id: c, name: `hub-${c}-indexer-1`, state: 'running', health: 'healthy', startedAt: ago(3600 * 5), image: 'indexer-hub/evm', restartCount: 0, version: '0.5.0' } }),
+  ),
   mk('pumpfun-observer', 'pump.fun trades observer', 'observer', { mode: 'helius' }),
-  ...['tron', 'ton', 'sol', 'ethereum', 'bsc'].map((c) => mk(`${c}-dragonfly`, `Dragonfly (${c})`, 'store', { disk: { bytes: Math.random() * 3 * GB, measuredAt: ago(300) }, health: null, container: { id: 'd', name: 'd', state: 'running', health: null, startedAt: ago(86400 * 3), image: 'dragonflydb/dragonfly', restartCount: 0, version: '1.30' } })),
+  mk('dragonfly', 'Dragonfly', 'store', { disk: { bytes: 2.4 * GB, measuredAt: ago(300) }, health: null, mode: null, container: { id: 'd', name: 'hub-dragonfly-1', state: 'running', health: null, startedAt: ago(86400 * 3), image: 'dragonflydb/dragonfly', restartCount: 0, version: '1.30' } }),
   mk('edge', 'Edge router', 'edge', { health: null, stats: null, container: null }),
 ];
 
@@ -65,6 +76,11 @@ const defaultEnv = [
   { key: 'TRON_API_KEY', default: null, override: '••••c0de', effective: '••••c0de', secret: true, source: 'override', description: null },
   { key: 'RUST_LOG', default: 'info', override: null, effective: 'info', secret: false, source: 'compose', description: null },
   { key: 'DRAGONFLY_URL', default: '••••6379', override: null, effective: '••••6379', secret: true, source: 'compose', description: null },
+  { key: 'TENANT_IDS', default: null, override: null, effective: '0,1,2', secret: false, source: 'tenants', description: 'Generated from the projects.' },
+  { key: 'TENANT_0_NAME', default: null, override: null, effective: 'meridian', secret: false, source: 'tenants', description: null },
+  { key: 'TENANT_0_DATABASE_URL', default: null, override: null, effective: '••••/pay', secret: true, source: 'tenants', description: null },
+  { key: 'TENANT_0_TOKEN_SHA256', default: null, override: null, effective: '••••9c1e', secret: true, source: 'tenants', description: null },
+  { key: 'HUB_DEPOSITS_STREAM', default: 'hub:deposits', override: null, effective: 'hub:deposits', secret: false, source: 'compose', description: null },
 ];
 
 let routes = [
@@ -81,6 +97,7 @@ let pruneState = 'idle';
 const json = (res, code, body) => {
   res.writeHead(code, { 'content-type': 'application/json' });
   res.end(body === undefined ? '' : JSON.stringify(body));
+  return true;
 };
 const readBody = (req) =>
   new Promise((r) => {
@@ -95,7 +112,7 @@ const readBody = (req) =>
     });
   });
 
-async function api(req, res, path) {
+async function api(req, res, path, query) {
   const m = req.method;
   if (m !== 'GET' && req.headers['x-requested-with'] !== 'hub') return json(res, 403, { error: 'csrf', message: 'missing X-Requested-With' });
   if (path === '/api/login' && m === 'POST') {
@@ -194,7 +211,7 @@ async function api(req, res, path) {
     return json(res, 200, { ok: true });
   }
   if (path === '/api/nodes/tron/measure') return json(res, 200, { ok: true });
-  if (path === '/api/routes' && m === 'GET') return json(res, 200, { routes, lastApply: { ok: true, at: ago(120), error: null }, upstreams: ['tron-dragonfly:6379'] });
+  if (path === '/api/routes' && m === 'GET') return json(res, 200, { routes, lastApply: { ok: true, at: ago(120), error: null }, upstreams: [], system: systemRoutes });
   if (path === '/api/routes' && m === 'POST') {
     const b = await readBody(req);
     console.log('route+', JSON.stringify(b));
@@ -224,6 +241,8 @@ async function api(req, res, path) {
     tokens = tokens.filter((x) => x.id !== decodeURIComponent(mm[1]));
     return json(res, 200, { ok: true });
   }
+  const pr = await projectsApi(req, res, path, query, m);
+  if (pr !== undefined) return pr;
   if (path === '/api/users')
     return json(res, 200, { users: [{ login: session, createdAt: ago(86400 * 5), lastLoginAt: ago(60), disabled: false, sessions: 1 }, { login: 'ops', createdAt: ago(86400 * 2), lastLoginAt: null, disabled: true, sessions: 0 }] });
   if (/^\/api\/users\/.+\/revoke$/.test(path)) return json(res, 200, { ok: true });
@@ -231,10 +250,311 @@ async function api(req, res, path) {
   return json(res, 404, { error: 'not_found', message: path });
 }
 
+// ---------- v2: projects (docs/PLAN.md, "v2 contract") ----------
+const CHAINS = ['tron', 'solana', 'ton', 'ethereum', 'bsc', 'polygon', 'base', 'arbitrum', 'optimism'];
+const COMPONENT = { tron: 'tron-indexer', solana: 'sol-indexer', ton: 'ton-indexer' };
+const compOf = (c) => COMPONENT[c] ?? `${c}-indexer`;
+const PORT_OF = { tron: 21040, solana: 21041, ton: 21042, ethereum: 21043, bsc: 21044, polygon: 21045, base: 21046, arbitrum: 21047, optimism: 21048 };
+const defSql = (c) => `SELECT address FROM deposit_address WHERE network='${c}' AND status='ACTIVE'`;
+const defWSql = (c) => `SELECT address, "createdAt" AS created_at, label, status FROM deposit_address WHERE network='${c}'`;
+
+// deterministic PRNG so the data stays the same between requests
+function rng(seed) {
+  let x = 0;
+  for (const ch of String(seed)) x = (Math.imul(x ^ ch.charCodeAt(0), 2654435761) + 0x9e3779b9) >>> 0;
+  return () => {
+    x ^= x << 13;
+    x >>>= 0;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    x >>>= 0;
+    return x / 4294967296;
+  };
+}
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const HEX = '0123456789abcdef';
+const pickN = (r, abc, n) => Array.from({ length: n }, () => abc[Math.floor(r() * abc.length)]).join('');
+function addr(chain, r) {
+  if (chain === 'tron') return 'T' + pickN(r, B58, 33);
+  if (chain === 'solana') return pickN(r, B58, 44);
+  if (chain === 'ton') return 'UQ' + pickN(r, B64, 46);
+  return '0x' + pickN(r, HEX, 40);
+}
+const txid = (chain, r) => (chain === 'solana' ? pickN(r, B58, 88) : chain === 'ton' ? pickN(r, HEX, 64) : chain === 'tron' ? pickN(r, HEX, 64) : '0x' + pickN(r, HEX, 64));
+
+const mkChain = (slug, chain, o = {}) => ({
+  chain,
+  component: compOf(chain),
+  enabled: false,
+  tenantId: null,
+  databaseUrl: null,
+  sql: defSql(chain),
+  walletsSql: defWSql(chain),
+  stream: `${chain}:deposits:${slug}`,
+  pending: false,
+  ...o,
+});
+let projects = [
+  { slug: 'meridian', name: 'Meridian', enabled: true, createdAt: ago(86400 * 40), tokenLast4: '9c1e', chains: { tron: { enabled: true, tenantId: 0, databaseUrl: 'postgres://••••/pay' } } },
+  { slug: 'polaris', name: 'Polaris store', enabled: true, createdAt: ago(86400 * 21), tokenLast4: '4f0a', chains: { tron: { enabled: true, tenantId: 1, databaseUrl: 'postgres://••••ments' }, ethereum: { enabled: true, tenantId: 0, databaseUrl: 'postgres://••••ments', pending: true }, bsc: { enabled: true, tenantId: 0, databaseUrl: 'postgres://••••ments' }, polygon: { enabled: false, tenantId: 0, databaseUrl: 'postgres://••••ments' } } },
+  { slug: 'zenith', name: 'App Zenith', enabled: true, createdAt: ago(86400 * 9), tokenLast4: 'b7d2', chains: { tron: { enabled: true, tenantId: 2, databaseUrl: 'postgres://••••oyage' }, solana: { enabled: true, tenantId: 0, databaseUrl: 'postgres://••••oyage', pending: true }, ton: { enabled: true, tenantId: 0, databaseUrl: 'postgres://••••down' } } },
+  { slug: 'sandbox', name: 'Sandbox', enabled: false, createdAt: ago(3600 * 5), tokenLast4: '0d11', chains: {} },
+].map((p) => ({ ...p, chains: Object.fromEntries(CHAINS.map((c) => [c, mkChain(p.slug, c, p.chains[c] ?? {})])) }));
+let applyPending = ['ethereum-indexer', 'sol-indexer'];
+const markPending = (comp) => {
+  if (!applyPending.includes(comp)) applyPending.push(comp);
+};
+
+const walletCache = new Map();
+function walletsOf(slug, chain) {
+  const k = `${slug}:${chain}`;
+  if (!walletCache.has(k)) {
+    const r = rng(k);
+    const n = 40 + Math.floor(r() * 180);
+    const list = Array.from({ length: n }, (_, i) => {
+      // a burst of fresh wallets in the last 24 h, the rest spread over 30 days
+      const ageS = i < 9 ? r() * 86400 : 86400 + r() * 86400 * 30;
+      return { address: addr(chain, r), created_at: ago(ageS), label: r() < 0.6 ? `user #${1000 + Math.floor(r() * 9000)}` : null, status: r() < 0.9 ? 'ACTIVE' : 'DISABLED' };
+    }).sort((a, b) => b.created_at.localeCompare(a.created_at));
+    walletCache.set(k, list);
+  }
+  return walletCache.get(k);
+}
+
+const ASSETS = {
+  tron: [['USDT', 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', 6, [1, 5000]], ['TRX', '', 6, [10, 20000]]],
+  solana: [['SOL', '', 9, [0.05, 30]], ['USDC', 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', 6, [5, 3000]]],
+  ton: [['TON', '', 9, [1, 500]], ['USDT', 'EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs', 6, [1, 2000]]],
+  ethereum: [['ETH', '', 18, [0.001, 4]], ['USDT', '0xdac17f958d2ee523a2206206994597c13d831ec7', 6, [10, 10000]]],
+  bsc: [['BNB', '', 18, [0.01, 9]], ['USDT', '0x55d398326f99059ff775485246999027b3197955', 18, [5, 5000]]],
+  polygon: [['POL', '', 18, [1, 900]]],
+};
+const toRaw = (r, dec, [lo, hi]) => {
+  const v = lo + r() * (hi - lo);
+  const whole = Math.floor(v);
+  const frac = Math.floor((v - whole) * 1e6)
+    .toString()
+    .padStart(6, '0');
+  const tail = dec > 6 ? pickN(r, '0123456789', dec - 6) : '';
+  return (BigInt(whole) * 10n ** BigInt(dec) + BigInt((frac + tail).slice(0, dec) || '0')).toString();
+};
+const depositCache = new Map();
+function depositsOf(slug) {
+  if (!depositCache.has(slug)) {
+    const p = projects.find((x) => x.slug === slug);
+    const chains = Object.values(p?.chains ?? {}).filter((c) => c.tenantId !== null && ASSETS[c.chain]);
+    const r = rng('dep:' + slug);
+    const out = [];
+    if (chains.length) {
+      for (let i = 0; i < 260; i++) {
+        const pc = chains[Math.floor(r() * chains.length)];
+        const [asset, contract, decimals, range] = ASSETS[pc.chain][Math.floor(r() * ASSETS[pc.chain].length)];
+        const ws = walletsOf(slug, pc.chain);
+        const ageS = Math.pow(r(), 2) * 86400 * 40; // denser recently
+        out.push({
+          chain: pc.chain,
+          tenant: slug,
+          txid: txid(pc.chain, r),
+          logIndex: contract && pc.chain !== 'tron' ? String(Math.floor(r() * 300)) : '0',
+          to: ws[Math.floor(r() * ws.length)].address,
+          from: addr(pc.chain, r),
+          asset,
+          contract,
+          amountRaw: toRaw(r, decimals, range),
+          decimals,
+          block: String(pc.chain === 'tron' ? 76500000 - Math.floor(ageS / 3) : pc.chain === 'solana' ? 370000000 - Math.floor(ageS / 0.4) : 21000000 - Math.floor(ageS / 12)),
+          blockTsMs: Math.round(Date.now() - ageS * 1000),
+          recordedAt: ago(ageS - 2),
+        });
+      }
+      // precision check: a whale ETH-like amount that floats cannot represent exactly
+      if (chains.some((c) => c.chain === 'ethereum'))
+        out.push({ chain: 'ethereum', tenant: slug, txid: '0x' + 'ab'.repeat(32), logIndex: '0', to: walletsOf(slug, 'ethereum')[0].address, from: '0x' + '11'.repeat(20), asset: 'ETH', contract: '', amountRaw: '123456789012345678901234567', decimals: 18, block: '21000123', blockTsMs: Date.now() - 3600_000, recordedAt: ago(3590) });
+      out.push({ chain: chains[0].chain, tenant: slug, txid: txid(chains[0].chain, r), logIndex: '0', to: walletsOf(slug, chains[0].chain)[0].address, from: addr(chains[0].chain, r), asset: '???', contract: 'unknown', amountRaw: '42000000', decimals: null, block: '1', blockTsMs: null, recordedAt: ago(7200) });
+    }
+    out.sort((a, b) => (b.blockTsMs ?? 0) - (a.blockTsMs ?? 0));
+    out.forEach((d, i) => (d.id = 100000 - i));
+    depositCache.set(slug, out);
+  }
+  return depositCache.get(slug);
+}
+
+const summary = (p) => ({
+  slug: p.slug,
+  name: p.name,
+  enabled: p.enabled,
+  createdAt: p.createdAt,
+  tokenLast4: p.tokenLast4,
+  chains: Object.values(p.chains)
+    .filter((c) => c.tenantId !== null)
+    .map((c) => ({ chain: c.chain, enabled: c.enabled })),
+  deposits24h: depositsOf(p.slug).filter((d) => (d.blockTsMs ?? 0) > Date.now() - 86400_000).length,
+});
+const detail = (p) => ({
+  ...summary(p),
+  chainsDetail: CHAINS.map((c) => ({ ...p.chains[c], pending: p.chains[c].pending && applyPending.includes(compOf(c)) })),
+  dragonflyUser: p.slug,
+  pending: [...new Set(Object.values(p.chains).filter((c) => c.pending).map((c) => compOf(c.chain)))].filter((c) => applyPending.includes(c)),
+});
+const secret = (n = 32) => pickN(Math.random, B64, n);
+
+const systemRoutes = [
+  ...CHAINS.map((c) => ({ id: `sys-v1-${c}`, host: '', path_prefix: `/v1/${c}/watch`, strip_prefix: true, upstream: `${compOf(c)}:${PORT_OF[c]}`, auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'project or admin token, checked by the indexer', updated_at: now() })),
+  { id: 'sys-hooks-sol', host: '', path_prefix: '/hooks/sol/', strip_prefix: true, upstream: 'sol-indexer:21041', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'Helius → /sol/helius[/n]', updated_at: now() },
+  { id: 'sys-hooks-ton', host: '', path_prefix: '/hooks/ton/', strip_prefix: true, upstream: 'ton-indexer:21042', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'tonapi → /ton/tonapi/<secret>', updated_at: now() },
+  { id: 'sys-node-sol', host: '', path_prefix: '/tron-node/walletsolidity/', strip_prefix: true, upstream: 'tron-node:8091', auth: 'token', auth_header: 'X-Node-Token', token_ids: [], allow_ips: [], enabled: true, note: 'NODE_TOKEN + panel tokens named node-*', updated_at: now() },
+  { id: 'sys-node', host: '', path_prefix: '/tron-node/wallet/', strip_prefix: true, upstream: 'tron-node:8090', auth: 'token', auth_header: 'X-Node-Token', token_ids: [], allow_ips: [], enabled: true, note: 'same', updated_at: now() },
+  { id: 'sys-panel', host: '', path_prefix: '/', strip_prefix: false, upstream: 'panel:8080', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'public server only, last', updated_at: now() },
+];
+
+function connectText(p, pub) {
+  const on = Object.values(p.chains).filter((c) => c.enabled);
+  const lines = ['# indexer-hub: project ' + p.slug, `HUB_PROJECT=${p.slug}`, 'HUB_PROJECT_TOKEN=<PROJECT_TOKEN>'];
+  for (const c of on) lines.push(`HUB_${c.chain.toUpperCase()}_WATCH_URL=${pub ? `https://hub.example.com/v1/${c.chain}` : `http://10.0.5.1:${PORT_OF[c.chain] === 21040 ? 20040 : PORT_OF[c.chain]}`}`);
+  if (!pub) {
+    lines.push(`HUB_DRAGONFLY_URL=redis://${p.slug}:<DRAGONFLY_PASSWORD>@10.0.5.1:21640`);
+    for (const c of on) lines.push(`HUB_${c.chain.toUpperCase()}_STREAM=${c.stream}`);
+  }
+  return lines.join('\n');
+}
+
+async function projectsApi(req, res, path, query, m) {
+  if (path === '/api/apply') {
+    if (m === 'GET') return json(res, 200, { pending: applyPending });
+    const b = await readBody(req);
+    const list = b.components ?? applyPending;
+    applyPending = applyPending.filter((c) => !list.includes(c));
+    for (const p of projects) for (const c of Object.values(p.chains)) if (list.includes(compOf(c.chain))) c.pending = false;
+    await new Promise((r) => setTimeout(r, 600));
+    return json(res, 200, { restarted: list });
+  }
+  if (path === '/api/projects' && m === 'GET') return json(res, 200, projects.map(summary));
+  if (path === '/api/projects' && m === 'POST') {
+    const b = await readBody(req);
+    if (!/^[a-z][a-z0-9]{1,31}$/.test(b.slug ?? '')) return json(res, 400, { error: 'bad_slug', message: 'slug must match ^[a-z][a-z0-9]{1,31}$' });
+    if (projects.some((p) => p.slug === b.slug)) return json(res, 409, { error: 'exists', message: 'project exists' });
+    const token = secret(43);
+    const p = { slug: b.slug, name: b.name || b.slug, enabled: true, createdAt: now(), tokenLast4: token.slice(-4), chains: Object.fromEntries(CHAINS.map((c) => [c, mkChain(b.slug, c)])) };
+    projects.push(p);
+    return json(res, 200, { project: detail(p), credentials: { token, dragonflyPassword: secret(32) } });
+  }
+  const mm = path.match(/^\/api\/projects\/([^/]+)(?:\/(.+))?$/);
+  if (!mm) return undefined;
+  const p = projects.find((x) => x.slug === decodeURIComponent(mm[1]));
+  if (!p) return json(res, 404, { error: 'not_found', message: 'unknown project' });
+  const sub = mm[2] ?? '';
+  if (!sub && m === 'GET') return json(res, 200, detail(p));
+  if (!sub && m === 'PUT') {
+    const b = await readBody(req);
+    if (typeof b.name === 'string') p.name = b.name;
+    if (typeof b.enabled === 'boolean' && b.enabled !== p.enabled) {
+      p.enabled = b.enabled;
+      for (const c of Object.values(p.chains)) if (c.enabled) (c.pending = true), markPending(compOf(c.chain));
+    }
+    return json(res, 200, detail(p));
+  }
+  if (!sub && m === 'DELETE') {
+    projects = projects.filter((x) => x !== p);
+    for (const c of Object.values(p.chains)) if (c.enabled) markPending(compOf(c.chain));
+    return json(res, 200, { ok: true });
+  }
+  let cm = sub.match(/^chains\/(\w+)(\/test)?$/);
+  if (cm) {
+    const c = p.chains[cm[1]];
+    if (!c) return json(res, 404, { error: 'not_found', message: 'unknown chain' });
+    if (cm[2]) {
+      await new Promise((r) => setTimeout(r, 400));
+      if (!c.databaseUrl) return json(res, 200, { ok: false, watched: null, wallets: null, error: 'no database URL set', ms: 1 });
+      if (c.databaseUrl.includes('down')) return json(res, 200, { ok: false, watched: 0, wallets: null, error: 'connect ECONNREFUSED 10.0.5.7:5432', ms: 5004 });
+      return json(res, 200, { ok: true, watched: walletsOf(p.slug, c.chain).length - 3, wallets: walletsOf(p.slug, c.chain).length, error: null, ms: 38 });
+    }
+    const b = await readBody(req);
+    console.log('chain', p.slug, cm[1], JSON.stringify(b));
+    if ('tenantId' in b && c.tenantId !== null && b.tenantId !== c.tenantId) return json(res, 400, { error: 'tenant_fixed', message: 'tenant id cannot change once set' });
+    if (b.tenantId != null && projects.some((x) => x !== p && x.chains[c.chain].tenantId === b.tenantId)) return json(res, 409, { error: 'tenant_taken', message: `tenant id ${b.tenantId} is taken on ${c.chain}` });
+    if (b.enabled && c.tenantId === null && b.tenantId == null) {
+      const used = new Set(projects.map((x) => x.chains[c.chain].tenantId));
+      let id = 0;
+      while (used.has(id)) id++;
+      c.tenantId = id;
+    }
+    if (b.tenantId != null) c.tenantId = b.tenantId;
+    if (typeof b.enabled === 'boolean') c.enabled = b.enabled;
+    if (typeof b.databaseUrl === 'string') c.databaseUrl = b.databaseUrl === '' ? null : `${b.databaseUrl.split(':')[0]}://••••${b.databaseUrl.slice(-4)}`;
+    for (const k of ['sql', 'walletsSql', 'stream']) if (typeof b[k] === 'string') c[k] = b[k];
+    c.pending = true;
+    markPending(compOf(c.chain));
+    return json(res, 200, detail(p));
+  }
+  if (sub === 'rotate') {
+    const b = await readBody(req);
+    const value = secret(b.what === 'token' ? 43 : 32);
+    if (b.what === 'token') {
+      p.tokenLast4 = value.slice(-4);
+      for (const c of Object.values(p.chains)) if (c.enabled) (c.pending = true), markPending(compOf(c.chain));
+    }
+    return json(res, 200, { value });
+  }
+  if (sub === 'connect')
+    return json(res, 200, {
+      private: connectText(p, false),
+      public: p.slug === 'sandbox' ? null : connectText(p, true),
+      notes: ['POST /watch with {"address": "…"} registers a new deposit address right away; the indexer also cold-loads them from your database on start.', 'Read deposits with XREADGROUP on the stream(s) above and XACK them after processing; entries are trimmed at about 1 000 000.'],
+    });
+  if (sub === 'wallets') {
+    const chain = query.get('chain');
+    const c = p.chains[chain];
+    if (!c) return json(res, 400, { error: 'bad_chain', message: 'chain required' });
+    if (c.databaseUrl?.includes('down')) return json(res, 200, { chain, total: null, items: [], error: 'connect ECONNREFUSED 10.0.5.7:5432\n(statement_timeout 5s, read-only)' });
+    const q = (query.get('q') ?? '').toLowerCase();
+    const since = query.get('since');
+    let list = walletsOf(p.slug, chain).filter((w) => (!q || w.address.toLowerCase().includes(q) || (w.label ?? '').toLowerCase().includes(q)) && (!since || w.created_at >= since));
+    const limit = Math.min(200, Number(query.get('limit') ?? 50));
+    const offset = Number(query.get('offset') ?? 0);
+    await new Promise((r) => setTimeout(r, 150));
+    return json(res, 200, { chain, total: list.length, items: list.slice(offset, offset + limit).map((w) => ({ address: w.address, createdAt: w.created_at, label: w.label, status: w.status })), error: null });
+  }
+  if (sub === 'deposits') {
+    const chain = query.get('chain');
+    const since = query.get('since');
+    const before = query.get('before') ? Number(query.get('before')) : null;
+    const limit = Math.min(200, Number(query.get('limit') ?? 50));
+    const sinceMs = since ? Date.parse(since) : null;
+    const list = depositsOf(p.slug).filter((d) => (!chain || d.chain === chain) && (sinceMs === null || (d.blockTsMs ?? Date.parse(d.recordedAt)) >= sinceMs) && (before === null || d.id < before));
+    const items = list.slice(0, limit);
+    return json(res, 200, { items, nextBefore: list.length > limit ? items[items.length - 1].id : null });
+  }
+  if (sub === 'stats') {
+    const deps = depositsOf(p.slug);
+    const dayAgo = Date.now() - 86400_000;
+    return json(res, 200, {
+      chains: Object.values(p.chains)
+        .filter((c) => c.tenantId !== null)
+        .map((c) => {
+          const down = c.databaseUrl?.includes('down');
+          const ws = walletsOf(p.slug, c.chain);
+          const cd = deps.filter((d) => d.chain === c.chain);
+          return {
+            chain: c.chain,
+            wallets: down ? null : ws.length,
+            wallets24h: down ? null : ws.filter((w) => Date.parse(w.created_at) > dayAgo).length,
+            deposits24h: cd.filter((d) => (d.blockTsMs ?? 0) > dayAgo).length,
+            deposits7d: cd.filter((d) => (d.blockTsMs ?? 0) > Date.now() - 7 * 86400_000).length,
+            watched: c.enabled ? (c.chain === 'tron' ? { addresses: ws.length - 2 } : c.chain === 'solana' ? { addresses: ws.length, ata: ws.length * 2 } : { addresses: ws.length }) : null,
+            error: down ? 'connect ECONNREFUSED 10.0.5.7:5432' : null,
+          };
+        }),
+      recorder: { ok: true, lastAt: ago(95), error: null },
+    });
+  }
+  return json(res, 404, { error: 'not_found', message: path });
+}
+
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
 createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  if (url.pathname.startsWith('/api/')) return api(req, res, url.pathname);
+  if (url.pathname.startsWith('/api/')) return api(req, res, url.pathname, url.searchParams);
   const p = normalize(join(DIST, url.pathname));
   const file = p.startsWith(DIST) && extname(p) ? p : join(DIST, 'index.html');
   try {

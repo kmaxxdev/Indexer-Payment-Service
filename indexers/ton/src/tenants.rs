@@ -9,11 +9,12 @@
 //! Config (a `TON_`-prefixed key wins over the generic one, as for every key of this service):
 //! - `TENANT_IDS=0,1,…` → for each id `TENANT_<id>_NAME` (required), `TENANT_<id>_DATABASE_URL`
 //!   (required), `TENANT_<id>_SQL` (default [`DEFAULT_SQL`]), `TENANT_<id>_STREAM` (default
-//!   `ton:deposits:<name>`).
+//!   `ton:deposits:<name>`), `TENANT_<id>_TOKEN_SHA256` (optional: the project token's sha256, 64
+//!   lowercase hex; that token may only use this tenant's watch routes, see `auth.rs`).
 //! - `TENANT_IDS` unset → the single-tenant setup this service always had: name
 //!   `TENANT_0_NAME` (default `appzenith`), database `TENANT_0_DATABASE_URL` / `DATABASE_URL`,
 //!   SQL `TON_TENANT_0_SQL`, stream `TON_TENANT_0_STREAM` (default `ton:deposits:appzenith`) —
-//!   SQL and stream prefixed-only, as before. Without any database URL: zero tenants (boots,
+//!   SQL and stream prefixed-only, as before; `TENANT_0_TOKEN_SHA256` as in the multi-tenant setup. Without any database URL: zero tenants (boots,
 //!   serves `/health`, emits nothing).
 //!
 //! Fail-closed: a degenerate `TENANT_IDS`, a missing required key, duplicate ids / names / streams,
@@ -24,6 +25,7 @@ use std::sync::atomic::AtomicBool;
 
 use sqlx::PgPool;
 
+use crate::auth::{self, TokenHash};
 use crate::registry::{bits, pack, Addr, Registry, MAX_TENANTS};
 use crate::tonapi;
 
@@ -38,11 +40,22 @@ pub struct TenantCfg {
     pub database_url: String,
     pub sql: String,
     pub stream: String,
+    /// sha256 of the project token (`TENANT_<id>_TOKEN_SHA256`); None = no project token.
+    pub token_sha256: Option<TokenHash>,
 }
 
 /// First non-empty value among `keys`.
 fn first(get: &dyn Fn(&str) -> Option<String>, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| get(k).filter(|v| !v.is_empty()))
+}
+
+/// The first non-empty of `keys` as a project token hash; fails (naming the key) on anything but
+/// 64 lowercase hex characters.
+fn token(get: &dyn Fn(&str) -> Option<String>, keys: &[&str]) -> anyhow::Result<Option<TokenHash>> {
+    match keys.iter().find_map(|k| get(k).filter(|v| !v.is_empty()).map(|v| (k, v))) {
+        None => Ok(None),
+        Some((k, v)) => auth::parse_token_sha256(k, &v).map(Some),
+    }
 }
 
 /// `TON_<key>` then `<key>`.
@@ -75,7 +88,8 @@ pub fn parse_tenants(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<(Ve
             .ok_or_else(|| anyhow::anyhow!("TENANT_{id}_DATABASE_URL is required (TENANT_IDS lists {id})"))?;
         let sql = pref(get, &format!("TENANT_{id}_SQL")).unwrap_or_else(|| DEFAULT_SQL.to_string());
         let stream = pref(get, &format!("TENANT_{id}_STREAM")).unwrap_or_else(|| format!("ton:deposits:{name}"));
-        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream });
+        let token_sha256 = token(get, &[&format!("TON_TENANT_{id}_TOKEN_SHA256"), &format!("TENANT_{id}_TOKEN_SHA256")])?;
+        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256 });
     }
     check_unique(&tenants)?;
     let default_id = if ids.contains(&0) {
@@ -104,6 +118,7 @@ fn legacy(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<(Vec<TenantCfg
         database_url,
         sql: sql.unwrap_or_else(|| DEFAULT_SQL.into()),
         stream: stream.unwrap_or_else(|| LEGACY_STREAM.into()),
+        token_sha256: token(get, &["TON_TENANT_0_TOKEN_SHA256", "TENANT_0_TOKEN_SHA256"])?,
     };
     Ok((vec![tenant], 0))
 }
@@ -118,11 +133,13 @@ fn check_unique(tenants: &[TenantCfg]) -> anyhow::Result<()> {
             anyhow::ensure!(t.stream != o.stream, "tenants `{}` and `{}` resolve to the same stream `{}` (each tenant needs its own stream)", t.name, o.name, t.stream);
         }
     }
-    Ok(())
+    let named: Vec<(&str, Option<TokenHash>)> = tenants.iter().map(|t| (t.name.as_str(), t.token_sha256)).collect();
+    auth::check_unique_hashes(&named)
 }
 
 /// Keys of the repo-root `.env` that belong to the TRON indexer: the dev stack shares that file,
-/// and its `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_STREAM` describe TRON tenants. They are
+/// and its `TENANT_IDS` / `TENANT_<n>_SQL` / `TENANT_<n>_STREAM` / `TENANT_<n>_TOKEN_SHA256`
+/// describe TRON tenants. They are
 /// not loaded from it (the `TON_`-prefixed forms are); the process env is not filtered.
 pub fn tron_owned_key(key: &str) -> bool {
     if key == "TENANT_IDS" {
@@ -130,7 +147,7 @@ pub fn tron_owned_key(key: &str) -> bool {
     }
     let Some(rest) = key.strip_prefix("TENANT_") else { return false };
     let Some((id, field)) = rest.split_once('_') else { return false };
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && matches!(field, "SQL" | "STREAM")
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && matches!(field, "SQL" | "STREAM" | "TOKEN_SHA256")
 }
 
 /// One tenant at run time. `idx` = position in `App.tenants` = its owner bit in the registry.
@@ -245,8 +262,8 @@ mod tests {
         assert_eq!(
             t,
             vec![
-                TenantCfg { id: 0, name: "zenith".into(), database_url: "postgresql://a/zenith".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:zenith".into() },
-                TenantCfg { id: 1, name: "other".into(), database_url: "postgresql://b/other".into(), sql: "SELECT addr FROM wallets".into(), stream: "ton:in:other".into() },
+                TenantCfg { id: 0, name: "zenith".into(), database_url: "postgresql://a/zenith".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:zenith".into(), token_sha256: None },
+                TenantCfg { id: 1, name: "other".into(), database_url: "postgresql://b/other".into(), sql: "SELECT addr FROM wallets".into(), stream: "ton:in:other".into(), token_sha256: None },
             ]
         );
         // the TON_ prefix wins, for the id list and for every per-tenant key
@@ -273,11 +290,11 @@ mod tests {
         let get = env(&[("DATABASE_URL", "pg"), ("TENANT_0_NAME", "zenith"), ("TON_TENANT_0_STREAM", "ton:deposits:zenith")]);
         let (t, def) = parse_tenants(&get).unwrap();
         assert_eq!(def, 0);
-        assert_eq!(t, vec![TenantCfg { id: 0, name: "zenith".into(), database_url: "pg".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:zenith".into() }]);
+        assert_eq!(t, vec![TenantCfg { id: 0, name: "zenith".into(), database_url: "pg".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:zenith".into(), token_sha256: None }]);
         // defaults: name appzenith, stream ton:deposits:appzenith; the generic TENANT_0_SQL/STREAM are TRON's
         let get = env(&[("TENANT_0_DATABASE_URL", "pg0"), ("DATABASE_URL", "pg"), ("TENANT_0_SQL", "tron sql"), ("TENANT_0_STREAM", "tron:deposits:x")]);
         let (t, _) = parse_tenants(&get).unwrap();
-        assert_eq!(t, vec![TenantCfg { id: 0, name: "appzenith".into(), database_url: "pg0".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:appzenith".into() }]);
+        assert_eq!(t, vec![TenantCfg { id: 0, name: "appzenith".into(), database_url: "pg0".into(), sql: DEFAULT_SQL.into(), stream: "ton:deposits:appzenith".into(), token_sha256: None }]);
         let get = env(&[("TON_TENANT_0_DATABASE_URL", "pgt"), ("DATABASE_URL", "pg"), ("TON_TENANT_0_SQL", "SELECT 1"), ("TON_TENANT_0_NAME", "n")]);
         let (t, _) = parse_tenants(&get).unwrap();
         assert_eq!((t[0].database_url.as_str(), t[0].sql.as_str(), t[0].name.as_str()), ("pgt", "SELECT 1", "n"));
@@ -317,12 +334,46 @@ mod tests {
 
     #[test]
     fn the_shared_root_env_keeps_its_tron_tenant_keys() {
-        for k in ["TENANT_IDS", "TENANT_0_SQL", "TENANT_12_STREAM"] {
+        for k in ["TENANT_IDS", "TENANT_0_SQL", "TENANT_12_STREAM", "TENANT_3_TOKEN_SHA256"] {
             assert!(tron_owned_key(k), "{k}");
         }
-        for k in ["TON_TENANT_IDS", "TENANT_0_NAME", "TENANT_0_DATABASE_URL", "TON_TENANT_0_SQL", "TENANT_X_SQL", "TENANT__SQL", "DATABASE_URL"] {
+        for k in ["TON_TENANT_IDS", "TENANT_0_NAME", "TENANT_0_DATABASE_URL", "TON_TENANT_0_SQL", "TENANT_X_SQL", "TENANT__SQL", "DATABASE_URL", "TON_TENANT_3_TOKEN_SHA256"] {
             assert!(!tron_owned_key(k), "{k}");
         }
+    }
+
+    // sha256("abc") and sha256("")
+    const H1: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const H2: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn project_token_hashes() {
+        let two = |extra: &[(&'static str, &'static str)]| {
+            let mut v = vec![("TENANT_IDS", "0,1"), ("TENANT_0_NAME", "a"), ("TENANT_0_DATABASE_URL", "p"), ("TENANT_1_NAME", "b"), ("TENANT_1_DATABASE_URL", "q")];
+            v.extend_from_slice(extra);
+            parse_tenants(&env(&v))
+        };
+        // valid, per tenant, optional
+        let (t, _) = two(&[("TENANT_1_TOKEN_SHA256", H1)]).unwrap();
+        assert_eq!((t[0].token_sha256, t[1].token_sha256), (None, Some(auth::sha256("abc"))));
+        // the TON_ form wins; an empty TON_ value falls back to the generic one
+        let (t, _) = two(&[("TENANT_0_TOKEN_SHA256", H1), ("TON_TENANT_0_TOKEN_SHA256", H2)]).unwrap();
+        assert_eq!(t[0].token_sha256, Some(auth::sha256("")));
+        let (t, _) = two(&[("TENANT_0_TOKEN_SHA256", H1), ("TON_TENANT_0_TOKEN_SHA256", "")]).unwrap();
+        assert_eq!(t[0].token_sha256, Some(auth::sha256("abc")));
+        // invalid hex fails the config, naming the key it came from
+        let e = two(&[("TENANT_1_TOKEN_SHA256", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")]).unwrap_err().to_string();
+        assert!(e.contains("TENANT_1_TOKEN_SHA256"), "{e}");
+        let e = two(&[("TENANT_1_TOKEN_SHA256", H1), ("TON_TENANT_1_TOKEN_SHA256", &H1[1..])]).unwrap_err().to_string();
+        assert!(e.contains("TON_TENANT_1_TOKEN_SHA256"), "{e}");
+        // two tenants with one token
+        assert!(two(&[("TENANT_0_TOKEN_SHA256", H1), ("TON_TENANT_1_TOKEN_SHA256", H1)]).unwrap_err().to_string().contains("same TOKEN_SHA256"));
+        // the single-tenant setup reads TENANT_0_TOKEN_SHA256 (TON_ first) too
+        let (t, _) = parse_tenants(&env(&[("DATABASE_URL", "pg"), ("TENANT_0_TOKEN_SHA256", H1)])).unwrap();
+        assert_eq!(t[0].token_sha256, Some(auth::sha256("abc")));
+        let (t, _) = parse_tenants(&env(&[("DATABASE_URL", "pg"), ("TENANT_0_TOKEN_SHA256", H1), ("TON_TENANT_0_TOKEN_SHA256", H2)])).unwrap();
+        assert_eq!(t[0].token_sha256, Some(auth::sha256("")));
+        assert!(parse_tenants(&env(&[("DATABASE_URL", "pg"), ("TENANT_0_TOKEN_SHA256", "nope")])).unwrap_err().to_string().contains("TENANT_0_TOKEN_SHA256"));
     }
 
     #[test]

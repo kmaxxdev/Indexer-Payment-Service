@@ -1,10 +1,12 @@
-//! Configuration from the environment. One binary serves one chain (`EVM_CHAIN=ethereum|bsc`); the
-//! chain picks every default (chain id, port, poll interval, window, range, tokens, the tenant SQL
-//! and stream names), so two instances differ only in `EVM_CHAIN` and their RPC / Dragonfly URLs.
+//! Configuration from the environment. One binary serves one chain
+//! (`EVM_CHAIN=ethereum|bsc|polygon|base|arbitrum|optimism`); the chain picks every default (chain
+//! id, port, poll interval, window, range, tokens, native mode, the tenant SQL and stream names), so
+//! the instances differ only in `EVM_CHAIN` and their RPC / Dragonfly URLs.
 //!
 //! Tenants follow the tron-indexer scheme (`TENANT_IDS`, `TENANT_<id>_NAME` / `_DATABASE_URL` /
-//! `_SQL` / `_STREAM`); an `EVM_`-prefixed key wins over the plain one. Invalid values refuse to
-//! start rather than fall back to a default: a wrong finality or token table moves money.
+//! `_SQL` / `_STREAM` / `_TOKEN_SHA256`); an `EVM_`-prefixed key wins over the plain one. Invalid
+//! values refuse to start rather than fall back to a default: a wrong finality or token table moves
+//! money.
 
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ use crate::evm::{self, Addr20};
 /// Tenants are packed into a `u64` owner mask per address (as in tron-indexer).
 pub const MAX_TENANTS: usize = 64;
 
-/// Both native coins (ETH, BNB) have 18 decimals.
+/// Every native coin (ETH, BNB, POL) has 18 decimals.
 pub const NATIVE_DECIMALS: u8 = 18;
 
 /// The tenant reload never runs more often than this: each run is every tenant's watched-address
@@ -26,6 +28,10 @@ pub const RELOAD_FLOOR: Duration = Duration::from_secs(300);
 pub enum Chain {
     Ethereum,
     Bsc,
+    Polygon,
+    Base,
+    Arbitrum,
+    Optimism,
 }
 
 impl Chain {
@@ -33,6 +39,10 @@ impl Chain {
         match s.trim() {
             "ethereum" => Some(Self::Ethereum),
             "bsc" => Some(Self::Bsc),
+            "polygon" => Some(Self::Polygon),
+            "base" => Some(Self::Base),
+            "arbitrum" => Some(Self::Arbitrum),
+            "optimism" => Some(Self::Optimism),
             _ => None,
         }
     }
@@ -40,36 +50,57 @@ impl Chain {
         match self {
             Self::Ethereum => "ethereum",
             Self::Bsc => "bsc",
+            Self::Polygon => "polygon",
+            Self::Base => "base",
+            Self::Arbitrum => "arbitrum",
+            Self::Optimism => "optimism",
         }
     }
+    pub const ALL: [Chain; 6] = [Self::Ethereum, Self::Bsc, Self::Polygon, Self::Base, Self::Arbitrum, Self::Optimism];
     pub fn chain_id(self) -> u64 {
         match self {
             Self::Ethereum => 1,
             Self::Bsc => 56,
+            Self::Polygon => 137,
+            Self::Base => 8453,
+            Self::Arbitrum => 42161,
+            Self::Optimism => 10,
         }
     }
     pub fn native_symbol(self) -> &'static str {
         match self {
             Self::Ethereum => "ETH",
             Self::Bsc => "BNB",
+            Self::Polygon => "POL",
+            Self::Base | Self::Arbitrum | Self::Optimism => "ETH",
         }
     }
     fn default_port(self) -> u16 {
         match self {
             Self::Ethereum => 21043,
             Self::Bsc => 21044,
+            Self::Polygon => 21045,
+            Self::Base => 21046,
+            Self::Arbitrum => 21047,
+            Self::Optimism => 21048,
         }
     }
+    /// About two blocks per poll on Polygon. The L2s' `finalized` head follows L1 finality and
+    /// jumps once per L1 epoch (6.4 min), so polling faster than Ethereum buys nothing there.
     fn default_poll_ms(self) -> u64 {
         match self {
-            Self::Ethereum => 12_000,
+            Self::Ethereum | Self::Base | Self::Arbitrum | Self::Optimism => 12_000,
             Self::Bsc => 3_000,
+            Self::Polygon => 4_000,
         }
     }
+    /// About an hour of blocks (Ethereum two), so the reload runs every 30 min.
     fn default_recent_blocks(self) -> u64 {
         match self {
             Self::Ethereum => 600,
             Self::Bsc => 8_000,
+            Self::Polygon | Self::Base | Self::Optimism => 1_800,
+            Self::Arbitrum => 14_400,
         }
     }
     /// The nominal block time (BSC as measured 2026-09-30): what the window spans until it is full
@@ -78,48 +109,84 @@ impl Chain {
         match self {
             Self::Ethereum => 12_000,
             Self::Bsc => 450,
+            Self::Polygon | Self::Base | Self::Optimism => 2_000,
+            Self::Arbitrum => 250,
         }
     }
+    /// A refused range is halved, so these only bound one `eth_getLogs`: ≈ 3 min of Polygon's
+    /// busy USDT, ≈ 7 min of Base / Optimism, ≈ 2 min of Arbitrum (a `finalized` jump is ≈ 190
+    /// blocks on the OP chains, ≈ 1 500 on Arbitrum).
     fn default_max_range(self) -> u64 {
         match self {
             Self::Ethereum => 50,
-            Self::Bsc => 100,
+            Self::Bsc | Self::Polygon => 100,
+            Self::Base | Self::Optimism => 200,
+            Self::Arbitrum => 500,
         }
     }
-    /// BSC: a block every 0.45 s makes the per-block read the bulk of the bill, while the watched
-    /// set is read in a few calls per round. Ethereum: 7 200 blocks a day cost less than balances.
+    /// BSC, Polygon and the L2s: 40 000 to 345 000 blocks a day make the per-block read the bulk of
+    /// the bill, while the watched set is read in a few calls per round; balances also raise an
+    /// alert for native coin a contract sends (an L1 → L2 bridge deposit), which blocks mode never
+    /// sees. Ethereum: 7 200 blocks a day cost less than balances.
     fn default_native_mode(self) -> NativeMode {
         match self {
             Self::Ethereum => NativeMode::Blocks,
-            Self::Bsc => NativeMode::Balances,
+            _ => NativeMode::Balances,
         }
     }
+    /// USDT, as on Ethereum (USDC can be added through EVM_TOKENS: see KNOWN_TOKENS).
     fn default_tokens(self) -> &'static str {
         match self {
             Self::Ethereum => "USDT:0xdAC17F958D2ee523a2206206994597C13D831ec7:6",
             Self::Bsc => "USDT:0x55d398326f99059fF775485246999027B3197955:18",
+            Self::Polygon => "USDT:0xc2132D05D31c914a87C6611C10748AEb04B58e8F:6",
+            Self::Base => "USDT:0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2:6",
+            Self::Arbitrum => "USDT:0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9:6",
+            Self::Optimism => "USDT:0x94b008aA00579c1307B0EF2c499aD98a8ce58e58:6",
         }
     }
-    /// Public endpoints for a dev box without `EVM_RPC_URLS` (rate limited; production sets its own).
+    /// Public endpoints for a dev box without `EVM_RPC_URLS` (rate limited; production sets its
+    /// own), a comma list as EVM_RPC_URLS: publicnode, then the chain's own public RPC.
     fn default_rpc(self) -> &'static str {
         match self {
             Self::Ethereum => "https://ethereum-rpc.publicnode.com",
             Self::Bsc => "https://bsc-rpc.publicnode.com",
+            Self::Polygon => "https://polygon-bor-rpc.publicnode.com,https://polygon-rpc.com",
+            Self::Base => "https://base-rpc.publicnode.com,https://mainnet.base.org",
+            Self::Arbitrum => "https://arbitrum-one-rpc.publicnode.com,https://arb1.arbitrum.io/rpc",
+            Self::Optimism => "https://optimism-rpc.publicnode.com,https://mainnet.optimism.io",
         }
+    }
+    /// The `finalized` / `safe` head moves in jumps: once per epoch (32 blocks, 6.4 min) on
+    /// Ethereum, and on the rollups once per L1 epoch that finalizes a batch (`finalized` lags L1
+    /// by ≈ 15–20 min there). Polygon's milestones and BSC's fast finality move it every few blocks.
+    fn tag_moves_per_epoch(self) -> bool {
+        matches!(self, Self::Ethereum | Self::Base | Self::Arbitrum | Self::Optimism)
     }
 }
 
 /// Stream / network prefixes of the project's indexers: a tenant stream that starts with another
 /// chain's prefix is a cross-wired env (e.g. the TRON indexer's `TENANT_0_STREAM`).
-const KNOWN_NETWORKS: &[&str] = &["tron", "solana", "ton", "ethereum", "bsc"];
+const KNOWN_NETWORKS: &[&str] = &["tron", "solana", "ton", "ethereum", "bsc", "polygon", "base", "arbitrum", "optimism"];
 
 /// Contracts whose symbol and decimals the contract table fixes (docs/product/evm-pass-progress.md).
 /// A configured entry for one of them must match exactly: USDT has 6 decimals on Ethereum and 18
-/// on BSC, and a swapped value would scale every deposit by 10^12.
+/// on BSC, and a swapped value would scale every deposit by 10^12. USDC: Circle's address list;
+/// USDT: the explorers (and docs.usdt0.to for Polygon and Arbitrum, now USDT0 at the same address;
+/// Base and Optimism: the bridged L1 USDT, not issued by Tether), checked 2026-10-09.
 const KNOWN_TOKENS: &[(Chain, &str, &str, u8)] = &[
     (Chain::Ethereum, "USDT", "0xdAC17F958D2ee523a2206206994597C13D831ec7", 6),
+    (Chain::Ethereum, "USDC", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", 6),
     (Chain::Bsc, "USDT", "0x55d398326f99059fF775485246999027B3197955", 18),
     (Chain::Bsc, "DOGE", "0xbA2aE424d960c26247Dd6c32edC70B295c744C43", 8),
+    (Chain::Polygon, "USDT", "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", 6),
+    (Chain::Polygon, "USDC", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", 6),
+    (Chain::Base, "USDT", "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2", 6),
+    (Chain::Base, "USDC", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", 6),
+    (Chain::Arbitrum, "USDT", "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", 6),
+    (Chain::Arbitrum, "USDC", "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", 6),
+    (Chain::Optimism, "USDT", "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", 6),
+    (Chain::Optimism, "USDC", "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", 6),
 ];
 
 /// How native-coin (ETH / BNB) deposits are found.
@@ -226,6 +293,9 @@ pub struct TenantCfg {
     pub database_url: String,
     pub sql: String,
     pub stream: String,
+    /// sha256 of the project's own token (`TENANT_<id>_TOKEN_SHA256`): a request carrying that
+    /// token may use the `/watch` routes of this tenant only.
+    pub token_sha256: Option<[u8; 32]>,
 }
 
 /// Debug by hand below: the RPC URLs carry an API key, the admin token is a secret.
@@ -276,6 +346,10 @@ pub struct Config {
     pub tenants: Vec<TenantCfg>,
     /// `/watch` etc. without `?name=` act on this tenant.
     pub default_tenant_id: u32,
+    /// HUB_DEPOSITS_STREAM: every deposit is also written there (same fields, same MULTI/EXEC as
+    /// the tenant's stream), trimmed to `hub_maxlen` (HUB_DEPOSITS_MAXLEN, `MAXLEN ~`). None = off.
+    pub hub_stream: Option<String>,
+    pub hub_maxlen: u64,
 }
 
 impl std::fmt::Debug for TenantCfg {
@@ -286,6 +360,7 @@ impl std::fmt::Debug for TenantCfg {
             .field("database_url", &"<redacted>")
             .field("sql", &self.sql)
             .field("stream", &self.stream)
+            .field("token_sha256", &self.token_sha256.map(|_| "<set>"))
             .finish()
     }
 }
@@ -312,6 +387,8 @@ impl std::fmt::Debug for Config {
             .field("port", &self.port)
             .field("admin_token", &self.admin_token.as_ref().map(|_| "<set>"))
             .field("tenants", &self.tenants)
+            .field("hub_stream", &self.hub_stream)
+            .field("hub_maxlen", &self.hub_maxlen)
             .finish_non_exhaustive()
     }
 }
@@ -349,16 +426,17 @@ fn parse_bool(key: &str, v: &str) -> anyhow::Result<bool> {
 }
 
 /// Keys that the repo's `.env` files share with the TRON indexer (`TENANT_IDS`, `TENANT_<n>_SQL`,
-/// `TENANT_<n>_STREAM` there carry a TRON query and a TRON stream). They are never imported from a
-/// `.env` file, only from the real process environment (Docker, Coolify), where each service has
-/// its own. In a `.env` use `EVM_TENANT_IDS` / `EVM_TENANT_<n>_*`, which are never skipped.
+/// `TENANT_<n>_STREAM` there carry a TRON query and a TRON stream; `TENANT_<n>_TOKEN_SHA256` names
+/// the project TRON's tenant n is, not ours). They are never imported from a `.env` file, only from
+/// the real process environment (Docker, Coolify), where each service has its own. In a `.env` use
+/// `EVM_TENANT_IDS` / `EVM_TENANT_<n>_*`, which are never skipped.
 pub fn tron_owned_key(key: &str) -> bool {
     if key == "TENANT_IDS" {
         return true;
     }
     let Some(rest) = key.strip_prefix("TENANT_") else { return false };
     let Some((id, field)) = rest.split_once('_') else { return false };
-    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && (field == "SQL" || field == "STREAM")
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && matches!(field, "SQL" | "STREAM" | "TOKEN_SHA256")
 }
 
 /// Load `.env` (dotenvy searches the parent directories too, so under `services/evm-indexer` this
@@ -438,17 +516,30 @@ pub fn parse_rpc_urls(raw: &str) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
+/// Parse a `TENANT_<id>_TOKEN_SHA256` value: exactly 64 lower-case hex digits (the panel writes
+/// sha256 that way; anything else is a cross-wired or truncated value, never a guess).
+pub fn parse_token_sha256(key: &str, v: &str) -> anyhow::Result<[u8; 32]> {
+    let v = v.trim();
+    anyhow::ensure!(
+        v.len() == 64 && v.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        "{key} must be 64 lower-case hex digits (the sha256 of the project token)"
+    );
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(v, &mut out).map_err(|_| anyhow::anyhow!("{key} is not hex"))?;
+    Ok(out)
+}
+
 /// Build the tenant list.
 ///
 /// - `EVM_TENANT_IDS` (or `TENANT_IDS`) set, e.g. `0,1` → per id `TENANT_<id>_NAME` (required),
 ///   `TENANT_<id>_DATABASE_URL` (required), `TENANT_<id>_SQL` (default: the chain's
-///   deposit_address query), `TENANT_<id>_STREAM` (default `<chain>:deposits:<name>`); each also
-///   as `EVM_TENANT_<id>_*`, which wins.
+///   deposit_address query), `TENANT_<id>_STREAM` (default `<chain>:deposits:<name>`),
+///   `TENANT_<id>_TOKEN_SHA256` (optional); each also as `EVM_TENANT_<id>_*`, which wins.
 /// - unset → zero tenants: the indexer boots, follows the chain and emits nothing until tenants
 ///   are configured and it is restarted.
 ///
-/// Fail-closed on a malformed list, a missing required key, a duplicate id / name / stream, a
-/// stream named after another network, or more than `MAX_TENANTS`.
+/// Fail-closed on a malformed list, a missing required key, a duplicate id / name / stream / token
+/// hash, a malformed token hash, a stream named after another network, or more than `MAX_TENANTS`.
 pub fn parse_tenants(env: Env, chain: Chain) -> anyhow::Result<(Vec<TenantCfg>, u32)> {
     let Some(raw) = first(env, &["EVM_TENANT_IDS", "TENANT_IDS"]) else {
         return Ok((Vec::new(), 0));
@@ -478,7 +569,11 @@ pub fn parse_tenants(env: Env, chain: Chain) -> anyhow::Result<(Vec<TenantCfg>, 
                 chain.name()
             );
         }
-        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream });
+        let token_sha256 = match evm_or(env, &key("TOKEN_SHA256")) {
+            Some(v) => Some(parse_token_sha256(&key("TOKEN_SHA256"), &v)?),
+            None => None,
+        };
+        tenants.push(TenantCfg { id: *id, name, database_url, sql, stream, token_sha256 });
     }
 
     // id → default / ordering, name → /watch routing, stream → delivery: two tenants sharing any of
@@ -488,6 +583,12 @@ pub fn parse_tenants(env: Env, chain: Chain) -> anyhow::Result<(Vec<TenantCfg>, 
             anyhow::ensure!(t.id != o.id, "duplicate tenant id {}", t.id);
             anyhow::ensure!(!t.name.eq_ignore_ascii_case(&o.name), "duplicate tenant name `{}` (names key /watch routing)", t.name);
             anyhow::ensure!(t.stream != o.stream, "tenants `{}` and `{}` resolve to the same stream `{}` (each tenant needs its own)", t.name, o.name, t.stream);
+            anyhow::ensure!(
+                t.token_sha256.is_none() || t.token_sha256 != o.token_sha256,
+                "tenants `{}` and `{}` have the same TOKEN_SHA256 (a project token routes to one tenant)",
+                t.name,
+                o.name
+            );
         }
     }
 
@@ -506,14 +607,15 @@ impl Config {
     }
 
     pub fn from(env: Env) -> anyhow::Result<Self> {
-        let raw_chain = first(env, &["EVM_CHAIN"]).ok_or_else(|| anyhow::anyhow!("EVM_CHAIN is required (ethereum or bsc)"))?;
-        let chain = Chain::parse(&raw_chain).ok_or_else(|| anyhow::anyhow!("EVM_CHAIN must be ethereum or bsc, got `{raw_chain}`"))?;
+        let names = || Chain::ALL.map(Chain::name).join(", ");
+        let raw_chain = first(env, &["EVM_CHAIN"]).ok_or_else(|| anyhow::anyhow!("EVM_CHAIN is required ({})", names()))?;
+        let chain = Chain::parse(&raw_chain).ok_or_else(|| anyhow::anyhow!("EVM_CHAIN must be one of {}, got `{raw_chain}`", names()))?;
 
         let rpc_urls = match first(env, &["EVM_RPC_URLS"]) {
             Some(raw) => parse_rpc_urls(&raw)?,
             None => {
-                tracing::warn!("EVM_RPC_URLS is not set — using the public {} endpoint (rate limited; set your own)", chain.name());
-                vec![chain.default_rpc().to_string()]
+                tracing::warn!("EVM_RPC_URLS is not set — using the public {} endpoints (rate limited; set your own)", chain.name());
+                parse_rpc_urls(chain.default_rpc())?
             }
         };
         let rps = match first(env, &["EVM_RPS"]) {
@@ -556,16 +658,28 @@ impl Config {
             Some(v) => Some(v.trim().parse::<u64>().map_err(|_| anyhow::anyhow!("EVM_START_BLOCK=`{v}` is not a block number"))?),
             None => None,
         };
-        // Ethereum's finalized / safe head moves once per epoch (32 blocks, 6.4 min): the cursor
-        // legitimately idles that long, so its default is well above one epoch.
-        let stale_default = match (chain, finality) {
-            (Chain::Ethereum, Finality::Finalized | Finality::Safe) => 1_200,
+        // Ethereum's finalized / safe head moves once per epoch (32 blocks, 6.4 min), a rollup's
+        // once per L1 epoch: the cursor legitimately idles that long, so the default is well above.
+        let stale_default = match finality {
+            Finality::Finalized | Finality::Safe if chain.tag_moves_per_epoch() => 1_200,
             _ => 180,
         };
         let stale_secs: u64 = parse_num(env, &["EVM_HEALTH_STALE_SECS"], stale_default)?;
         let reload_ms: u64 = parse_num(env, &["EVM_RELOAD_INTERVAL_MS", "INDEXER_RELOAD_INTERVAL_MS"], 3_600_000u64)?;
         let port: u16 = parse_num(env, &["EVM_INDEXER_PORT"], chain.default_port())?;
         let (tenants, default_tenant_id) = parse_tenants(env, chain)?;
+        let hub_stream = evm_or(env, "HUB_DEPOSITS_STREAM").map(|s| s.trim().to_string());
+        if let Some(h) = &hub_stream {
+            anyhow::ensure!(
+                !tenants.iter().any(|t| &t.stream == h),
+                "HUB_DEPOSITS_STREAM `{h}` is a tenant's stream: its deposits would be written there twice"
+            );
+        }
+        let hub_maxlen: u64 = match evm_or(env, "HUB_DEPOSITS_MAXLEN") {
+            Some(v) => v.trim().parse().map_err(|_| anyhow::anyhow!("HUB_DEPOSITS_MAXLEN=`{v}` is not a valid number"))?,
+            None => 1_000_000,
+        };
+        anyhow::ensure!(hub_maxlen >= 1, "HUB_DEPOSITS_MAXLEN must be at least 1");
 
         Ok(Config {
             chain,
@@ -591,6 +705,8 @@ impl Config {
             dragonfly_url: evm_or(env, "DRAGONFLY_URL").unwrap_or_else(|| "redis://127.0.0.1:21011".to_string()),
             tenants,
             default_tenant_id,
+            hub_stream,
+            hub_maxlen,
         })
     }
 
@@ -741,7 +857,122 @@ mod tests {
     fn chain_is_required_and_exact() {
         assert!(Config::from(&env_of(&[])).is_err());
         assert!(Config::from(&env_of(&[("EVM_CHAIN", "BSC")])).is_err());
-        assert!(Config::from(&env_of(&[("EVM_CHAIN", "polygon")])).is_err());
+        assert!(Config::from(&env_of(&[("EVM_CHAIN", "Polygon")])).is_err());
+        assert!(Config::from(&env_of(&[("EVM_CHAIN", "avalanche")])).is_err());
+        for c in Chain::ALL {
+            assert_eq!(Chain::parse(c.name()), Some(c));
+        }
+    }
+
+    #[test]
+    fn the_new_chain_presets() {
+        // (chain, id, port, poll ms, window, range, native, stale s, tokens)
+        let want = [
+            ("polygon", 137, 21045, 4_000, 1_800, 100, "POL", 180, "0xc2132D05D31c914a87C6611C10748AEb04B58e8F"),
+            ("base", 8453, 21046, 12_000, 1_800, 200, "ETH", 1_200, "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2"),
+            ("arbitrum", 42161, 21047, 12_000, 14_400, 500, "ETH", 1_200, "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"),
+            ("optimism", 10, 21048, 12_000, 1_800, 200, "ETH", 1_200, "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58"),
+        ];
+        for (name, id, port, poll, window, range, native, stale, usdt) in want {
+            let c = Config::from(&env_of(&[
+                ("EVM_CHAIN", name),
+                ("TENANT_IDS", "0"),
+                ("TENANT_0_NAME", "zenith"),
+                ("TENANT_0_DATABASE_URL", "postgresql://x"),
+            ]))
+            .unwrap();
+            assert_eq!(c.chain.name(), name);
+            assert_eq!((c.chain_id, c.port, c.poll_interval.as_millis(), c.recent_blocks, c.max_range), (id, port, poll, window, range), "{name}");
+            assert_eq!((c.boot_rewind, c.chain.native_symbol(), c.health_stale.as_secs()), (window, native, stale), "{name}");
+            assert_eq!(c.finality, Finality::Finalized, "{name}: finalized by default (on a rollup it follows L1)");
+            assert!(c.native_balances(), "{name}: native from balances by default");
+            assert_eq!(c.tokens.len(), 1, "{name}: USDT only, as ethereum");
+            assert_eq!((c.tokens[0].symbol.as_str(), c.tokens[0].contract_checksum.as_str(), c.tokens[0].decimals), ("USDT", usdt, 6), "{name}");
+            assert_eq!(c.rpc_urls.len(), 2, "{name}: publicnode, then the chain's own RPC");
+            assert!(c.rpc_urls.iter().all(|u| u.starts_with("https://")));
+            assert_eq!(c.cursor_key(), format!("evm:{name}:cursor"));
+            assert_eq!(c.balance_keys().1, format!("evm:{name}:bal"));
+            let t = &c.tenants[0];
+            assert_eq!(t.stream, format!("{name}:deposits:zenith"));
+            assert_eq!(t.sql, format!("SELECT address FROM deposit_address WHERE network='{name}' AND status='ACTIVE'"));
+            // the window spans about an hour: the reload runs every 30 min
+            assert_eq!(c.reload_every(None), Duration::from_secs(1_800), "{name}");
+            // EVM_FINALITY=N overrides the tag (and the health default follows)
+            let c = Config::from(&env_of(&[("EVM_CHAIN", name), ("EVM_FINALITY", "64")])).unwrap();
+            assert_eq!((c.finality, c.health_stale.as_secs()), (Finality::Confirmations(64), 180));
+            let c = Config::from(&env_of(&[("EVM_CHAIN", name), ("EVM_NATIVE_MODE", "blocks"), ("EVM_RPC_URLS", "https://x.example/k/")])).unwrap();
+            assert!(c.native_blocks());
+            assert_eq!(c.rpc_urls, vec!["https://x.example/k/".to_string()]);
+        }
+        // a stream of another of the new networks is cross-wired
+        let e = env_of(&[("EVM_CHAIN", "base"), ("TENANT_IDS", "0"), ("TENANT_0_NAME", "v"), ("TENANT_0_DATABASE_URL", "p"), ("TENANT_0_STREAM", "optimism:deposits:v")]);
+        assert!(Config::from(&e).is_err());
+    }
+
+    #[test]
+    fn usdc_is_known_on_every_chain_but_bsc() {
+        for (chain, addr) in [
+            (Chain::Ethereum, "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+            (Chain::Polygon, "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"),
+            (Chain::Base, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+            (Chain::Arbitrum, "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"),
+            (Chain::Optimism, "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85"),
+        ] {
+            let t = parse_tokens(chain, &format!("{},USDC:{addr}:6", chain.default_tokens())).unwrap();
+            assert_eq!((t[1].symbol.as_str(), t[1].contract_checksum.as_str()), ("USDC", addr));
+            assert!(parse_tokens(chain, &format!("USDC:{addr}:18")).is_err(), "{chain:?}");
+            assert!(parse_tokens(chain, &format!("USDT:{addr}:6")).is_err(), "{chain:?}");
+        }
+        // the table is per chain: Base's USDT address means nothing on Arbitrum
+        assert!(parse_tokens(Chain::Arbitrum, "FOO:0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2:18").is_ok());
+        assert!(parse_tokens(Chain::Base, "FOO:0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2:18").is_err());
+    }
+
+    const HASH_A: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const HASH_B: &str = "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752";
+
+    fn two_tenants(extra: &[(&str, &str)]) -> anyhow::Result<Config> {
+        let mut v: Vec<(&str, &str)> = vec![
+            ("EVM_CHAIN", "polygon"),
+            ("TENANT_IDS", "0,1"),
+            ("TENANT_0_NAME", "zenith"),
+            ("TENANT_0_DATABASE_URL", "p"),
+            ("TENANT_1_NAME", "polaris"),
+            ("TENANT_1_DATABASE_URL", "p"),
+        ];
+        v.extend_from_slice(extra);
+        Config::from(&env_of(&v))
+    }
+
+    #[test]
+    fn tenant_token_hashes() {
+        let c = two_tenants(&[("TENANT_0_TOKEN_SHA256", HASH_A)]).unwrap();
+        let mut a = [0u8; 32];
+        hex::decode_to_slice(HASH_A, &mut a).unwrap();
+        assert_eq!((c.tenants[0].token_sha256, c.tenants[1].token_sha256), (Some(a), None));
+        // the EVM_ form wins, as for the other tenant keys
+        let c = two_tenants(&[("TENANT_1_TOKEN_SHA256", HASH_A), ("EVM_TENANT_1_TOKEN_SHA256", HASH_B)]).unwrap();
+        assert_eq!(hex::encode(c.tenants[1].token_sha256.unwrap()), HASH_B);
+        // exactly 64 lower-case hex digits, unique per tenant
+        for bad in [&HASH_A.to_uppercase()[..], &HASH_A[1..], "zz86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "token"] {
+            assert!(two_tenants(&[("TENANT_0_TOKEN_SHA256", bad)]).is_err(), "{bad}");
+        }
+        assert!(two_tenants(&[("TENANT_0_TOKEN_SHA256", HASH_A), ("TENANT_1_TOKEN_SHA256", HASH_A)]).is_err());
+        // never printed
+        let d = format!("{:?}", two_tenants(&[("TENANT_0_TOKEN_SHA256", HASH_A)]).unwrap());
+        assert!(!d.contains(HASH_A) && d.contains("<set>"), "{d}");
+    }
+
+    #[test]
+    fn the_hub_stream() {
+        let c = two_tenants(&[]).unwrap();
+        assert_eq!((c.hub_stream.as_deref(), c.hub_maxlen), (None, 1_000_000), "off by default");
+        let c = two_tenants(&[("HUB_DEPOSITS_STREAM", "hub:deposits"), ("HUB_DEPOSITS_MAXLEN", "5000")]).unwrap();
+        assert_eq!((c.hub_stream.as_deref(), c.hub_maxlen), (Some("hub:deposits"), 5_000));
+        assert_eq!(two_tenants(&[("HUB_DEPOSITS_STREAM", "")]).unwrap().hub_stream, None, "empty = off");
+        assert!(two_tenants(&[("HUB_DEPOSITS_STREAM", "hub:deposits"), ("HUB_DEPOSITS_MAXLEN", "0")]).is_err());
+        assert!(two_tenants(&[("HUB_DEPOSITS_MAXLEN", "lots")]).is_err());
+        assert!(two_tenants(&[("HUB_DEPOSITS_STREAM", "polygon:deposits:zenith")]).is_err(), "a tenant's own stream");
     }
 
     #[test]
@@ -861,6 +1092,8 @@ mod tests {
         assert!(tron_owned_key("TENANT_IDS"));
         assert!(tron_owned_key("TENANT_0_SQL"));
         assert!(tron_owned_key("TENANT_12_STREAM"));
+        assert!(tron_owned_key("TENANT_3_TOKEN_SHA256"));
+        assert!(!tron_owned_key("EVM_TENANT_3_TOKEN_SHA256"));
         assert!(!tron_owned_key("TENANT_0_NAME"));
         assert!(!tron_owned_key("TENANT_0_DATABASE_URL"));
         assert!(!tron_owned_key("EVM_TENANT_0_SQL"));
