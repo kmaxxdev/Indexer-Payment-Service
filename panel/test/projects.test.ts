@@ -272,7 +272,7 @@ test('pending apply: per component and chain, cleared by Apply (restart) or a la
   assert.equal((await p.json('POST', '/api/projects/zenith/rotate', { what: 'x' })).status, 400);
 });
 
-test('connect info: private (published ports, streams, Dragonfly) and public (/v1/<chain>, no Dragonfly)', async () => {
+test('connect info: private (published ports, streams, Dragonfly, the node on the edge) and public (/v1/<chain>, /node/tron, no Dragonfly)', async () => {
   const p = await setup({ TRON_INDEXER_PUBLISH_PORT: '20040', HUB_PRIVATE_ADDR: '10.0.5.1' });
   await p.json('POST', '/api/projects', { slug: 'zenith', name: 'Zenith' });
   await p.json('PUT', '/api/projects/zenith/chains/tron', { databaseUrl: URL_TRON, enabled: true });
@@ -291,6 +291,8 @@ test('connect info: private (published ports, streams, Dragonfly) and public (/v
       'DEPOSITS_STREAM_TRON=tron:deposits:zenith',
       'DEPOSITS_STREAM_POLYGON=polygon:deposits:zenith',
       'STREAM_DRAGONFLY_URL=redis://zenith:<DRAGONFLY_PASSWORD>@10.0.5.1:21640',
+      'TRON_HTTP_ENDPOINTS=http://10.0.5.1:21000/node/tron',
+      'TRON_NODE_TOKEN=<NODE_TOKEN>',
       '',
     ].join('\n'),
   );
@@ -303,10 +305,18 @@ test('connect info: private (published ports, streams, Dragonfly) and public (/v
       'INDEXER_TENANT=zenith',
       'INDEXER_URL_TRON=https://hub.example.com/v1/tron',
       'INDEXER_URL_POLYGON=https://hub.example.com/v1/polygon',
+      'TRON_HTTP_ENDPOINTS=https://hub.example.com/node/tron',
+      'TRON_NODE_TOKEN=<NODE_TOKEN>',
       '',
     ].join('\n'),
   );
   assert.ok(c.notes.some((n: string) => n.includes('Apply')));
+  assert.ok(c.notes.some((n: string) => n.includes('X-Node-Token') && n.includes('node-*')));
+  // no TRON: no node lines
+  await p.json('PUT', '/api/projects/zenith/chains/tron', { enabled: false });
+  const noTron = (await p.json('GET', '/api/projects/zenith/connect')).body;
+  assert.ok(!noTron.private.includes('TRON_') && !noTron.public.includes('TRON_'));
+  assert.ok(!noTron.notes.some((n: string) => n.includes('X-Node-Token')));
   // every NET name and the published-port overrides
   const all = buildConnectInfo(
     {
@@ -327,9 +337,10 @@ test('connect info: private (published ports, streams, Dragonfly) and public (/v
         pending: false,
       })),
     },
-    { ...p.cfg, publicHost: null, publishPorts: { ...p.cfg.publishPorts, bsc: 30044 } },
+    { ...p.cfg, publicHost: null, publishPorts: { ...p.cfg.publishPorts, bsc: 30044 }, edgePrivatePort: 31000 },
   );
   assert.equal(all.public, null);
+  assert.match(all.private, /^TRON_HTTP_ENDPOINTS=http:\/\/10\.0\.5\.1:31000\/node\/tron$/m);
   assert.deepEqual(
     all.private.split('\n').filter((l) => l.startsWith('INDEXER_URL_')),
     [

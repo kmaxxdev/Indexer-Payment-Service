@@ -7,8 +7,23 @@
           "listen": [":8080"],
           "automatic_https": { "disable": true },
           "routes": [
-            { "match": [{ "path": ["/healthz"] }], "handle": [{ "handler": "static_response", "status_code": 200, "body": "ok" }], "terminal": true },
-            { "handle": [{ "handler": "static_response", "status_code": 404, "body": "not found" }], "terminal": true }
+            { "handle": [{ "handler": "headers", "response": { "delete": ["Server"], "deferred": true } }] },
+            {
+              "match": [{ "path": ["/healthz"], "remote_ip": { "ranges": ["127.0.0.0/8", "::1/128"] } }],
+              "handle": [{ "handler": "static_response", "status_code": 200, "body": "ok" }],
+              "terminal": true
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 503,
+                  "headers": { "Content-Type": ["text/plain; charset=utf-8"], "X-Content-Type-Options": ["nosniff"] },
+                  "body": "no available server\n"
+                }
+              ],
+              "terminal": true
+            }
           ]
         },
         "private": {

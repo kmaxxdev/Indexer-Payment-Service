@@ -3,7 +3,7 @@
 import { Users } from './server/auth.ts';
 import { dbPathFromEnv, dragonflyUrlFromEnv, parseMasterKey } from './server/config.ts';
 import { audit, checkMasterKey, openDb, type DB } from './server/db.ts';
-import { Dragonfly, importKeys, type AclAdmin } from './server/dragonfly.ts';
+import { Dragonfly, importKeys, parseRename, type AclAdmin } from './server/dragonfly.ts';
 import { silentLogger } from './server/log.ts';
 import { ProjectService } from './server/projects.ts';
 
@@ -25,9 +25,11 @@ const USAGE = `usage:
                              (never from the command line) and enables the chains; new rows get the
                              default SQL (cold-load, wallets, service wallets) and stream, existing
                              rows keep theirs (change them in the panel)
-  hub dragonfly import (--from <redis-url> | --from-env VAR) [--match 'tron:*' …] [--dry-run] [--replace]
+  hub dragonfly import (--from <redis-url> | --from-env VAR) [--match 'tron:*' …] [--rename <from>=<to> …]
+                       [--dry-run] [--replace]
                              copy keys into the shared Dragonfly (SCAN + DUMP + RESTORE); existing keys
-                             are skipped and listed unless --replace
+                             are skipped and listed unless --replace; --rename restores a key starting
+                             with <from> under <to> + the rest of its name
 
 env: HUB_DB_PATH (default /data/hub.db); projects also HUB_MASTER_KEY and HUB_DRAGONFLY_URL
      (or HUB_DRAGONFLY_PASSWORD)`;
@@ -145,8 +147,9 @@ async function dragonflyCmd(db: DB, argv: string[], out: (s: string) => void, de
   const match = flags.get('match') ?? [];
   const dryRun = flags.has('dry-run');
   const replace = flags.has('replace');
-  const r = await (deps.importKeys ?? importKeys)(from, to, { match, dryRun, replace, log: out });
-  audit(db, { actor: 'cli', ip: null, action: 'dragonfly.import', target: null, detail: { match, dryRun, replace, scanned: r.scanned, copied: r.copied.length, skipped: r.skipped.length, failed: r.failed.length } });
+  const rename = (flags.get('rename') ?? []).map(parseRename);
+  const r = await (deps.importKeys ?? importKeys)(from, to, { match, dryRun, replace, rename, log: out });
+  audit(db, { actor: 'cli', ip: null, action: 'dragonfly.import', target: null, detail: { match, rename, dryRun, replace, scanned: r.scanned, copied: r.copied.length, skipped: r.skipped.length, failed: r.failed.length } });
   out(`${dryRun ? 'dry run: ' : ''}${r.scanned} key(s) scanned, ${r.copied.length} ${dryRun ? 'would be copied' : 'copied'}, ${r.skipped.length} skipped (exist in the target), ${r.failed.length} failed`);
   for (const k of r.skipped.slice(0, 50)) out(`skipped ${k}`);
   if (r.skipped.length > 50) out(`… and ${r.skipped.length - 50} more skipped`);

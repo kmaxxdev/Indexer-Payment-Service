@@ -7,8 +7,8 @@ The indexer-hub control panel: one Node 24 process (Hono + `node:sqlite`) that
 - polls container state, health, stats, disk, and the components' own status endpoints;
 - starts / stops / restarts / execs into the containers of **its own compose project only**
   (Docker socket), and only for the ids in `src/server/components.ts`;
-- builds the edge (Caddy) config (two servers: public :8080 with the panel as catch-all, private
-  :8081) from the routes plus generated system routes and pushes it over `/run/edge/admin.sock`;
+- builds the edge (Caddy) config (two servers: public :8080 with the panel, private :8081) from the
+  routes plus generated system routes and pushes it over `/run/edge/admin.sock` (see "Edge" below);
 - keeps the **projects** (tenants): generates every indexer's `TENANT_*` keys, one Dragonfly ACL
   user per project, read-only queries against each project's Postgres (wallets, stats, test);
 - records every deposit from `hub:deposits` into SQLite (group `hub-recorder`);
@@ -56,11 +56,42 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
 | `HUB_DRAGONFLY_URL` | `redis://default:<HUB_DRAGONFLY_PASSWORD>@dragonfly:6379` | the shared Dragonfly as `default`: ACL users, recorder, `hub dragonfly import` target |
 | `HUB_DRAGONFLY_PASSWORD` | | used for the default `HUB_DRAGONFLY_URL` (URL-encoded) |
 | `HUB_DEPOSITS_STREAM` | `hub:deposits` | the stream the recorder consumes |
-| `HUB_PUBLIC_HOST` | | e.g. `hub.example.com`: the public connect snippet (`https://<host>/v1/<chain>`) |
+| `HUB_PUBLIC_HOST` | | e.g. `hub.example.com`: the public connect snippet (`https://<host>/v1/<chain>`, `https://<host>/node/tron`) |
 | `HUB_PRIVATE_ADDR` | `10.0.5.1` | the address in the private connect snippet |
+| `EDGE_PRIVATE_PUBLISH_PORT` | 21000 | the edge's private port in the private snippet (`http://<HUB_PRIVATE_ADDR>:<port>/node/tron`) |
+| `HUB_PANEL_MASK` | | the admin mask: one path segment, 8-64 `A-Z a-z 0-9 _ -` (`openssl rand -hex 12`), not `v1`/`hooks`/`node`/`healthz`; anything else refuses to start. Set = the panel only at `https://<host>/<mask>/` |
+| `HUB_MASK_DECOY` | 503 | with a mask, what "no route" answers: `503` `no available server` or `404` `404 page not found` (Traefik's own answers) |
 | `<NAME>_INDEXER_PUBLISH_PORT` | tron 20040, others 21041-21048 | host ports in the private snippet (`TRON_`, `SOL_`, `TON_`, `ETHEREUM_`, `BSC_`, `POLYGON_`, `BASE_`, `ARBITRUM_`, `OPTIMISM_`) |
 | `DRAGONFLY_PUBLISH_PORT` | 21640 | Dragonfly host port in the private snippet |
-| `HUB_PANEL_UPSTREAM` | `panel:8080` | the public edge server's catch-all |
+| `HUB_PANEL_UPSTREAM` | `panel:8080` | the panel's upstream on the public edge server |
+
+## Edge
+
+Order on the public server (`:8080`, the one Coolify domain):
+1. `/healthz`, only to loopback (the edge's own HEALTHCHECK; Caddy `remote_ip`, the immediate peer);
+2. user routes bound to a host;
+3. system routes (both servers):
+   - `/v1/<chain>/watch…` → the chain's indexer, `/v1/<chain>` stripped (the indexer checks the token);
+   - `/hooks/solana/…` → `sol-indexer:21041` `/sol/…` (Helius: `https://<host>/hooks/solana/helius`);
+   - `/hooks/ton/…` → `ton-indexer:21042` `/ton/…` (TonAPI: `https://<host>/hooks/ton/tonapi`);
+   - `/node/tron/wallet/…` → `tron-node:8090`, `/node/tron/walletsolidity/…` → `tron-node:8091`, `/node/tron`
+     stripped; header `X-Node-Token` only (`NODE_TOKEN` + panel tokens named `node-*`), dropped before
+     proxying, 401 without;
+4. anything else under `/v1/`, `/hooks/`, `/node/`: "no route";
+5. with `HUB_PANEL_MASK`: `/<mask>` → 308 `/<mask>/`, `/<mask>/…` → the panel with `/<mask>` stripped
+   (matched case-sensitively);
+6. user routes for any host;
+7. without a mask: the panel as the catch-all;
+8. "no route": with a mask the decoy (`HUB_MASK_DECOY`, `text/plain`, `nosniff`, no `Server` header), so a
+   bare visit looks like an empty Traefik; without a mask 404 `not found`.
+
+The private server (`:8081`, published on `HUB_BIND_IP:21000`) has 1 (for anyone), 2-4, 6 and 404
+`not found`: no panel, no mask, no decoy.
+
+Under a mask the panel works at runtime, with no rebuild: it writes `<base href="/<mask>/">` into
+`index.html`, the build references its assets relatively (vite `base: './'`), and the web app takes its
+router base and API base from that tag (`web/src/base.ts`). Without a mask everything is at `/` (tests,
+`pnpm dev`, the mock server).
 
 ## Security behaviour
 
@@ -69,8 +100,9 @@ the admin socket as root with mode 0755. Mount `/var/run/docker.sock`, the `edge
   stranger cannot lock the owner out); soft: past 50 per login from everywhere every attempt waits
   2 s. At most 2 password checks (scrypt) run at once with 8 queued, beyond that 429 `busy`.
   Logins that are not valid names share one bucket.
-- **Session cookie** `__Host-hub_session` (Secure, Path=/, no Domain); `hub_session` without
-  Secure only with `HUB_INSECURE_COOKIE=1`.
+- **Session cookie** `__Host-hub_session` (Secure, Path=/, no Domain); under the admin mask
+  `__Secure-hub_session` with Path=/<mask>/ (never sent to `/v1/`, `/hooks/`, `/node/` or the user
+  routes on the same domain); `hub_session` without Secure only with `HUB_INSECURE_COOKIE=1`.
 - **Master key**: a check value is encrypted on the first boot; a later boot with another
   `HUB_MASTER_KEY` refuses to start. A single stored value that cannot be decrypted is skipped
   (its key name is logged, never the value) instead of failing the overlay or the edge push.

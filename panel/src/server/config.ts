@@ -39,9 +39,39 @@ export type Config = {
   publishPorts: Record<ChainId, number>;
   /** DRAGONFLY_PUBLISH_PORT (default 21640). */
   dragonflyPublishPort: number;
-  /** HUB_PANEL_UPSTREAM (default panel:8080): the edge's public catch-all upstream. */
+  /** HUB_PANEL_UPSTREAM (default panel:8080): the panel's upstream on the edge's public server. */
   panelUpstream: string;
+  /** EDGE_PRIVATE_PUBLISH_PORT (default 21000): the edge's private listener on HUB_PRIVATE_ADDR (connect snippets). */
+  edgePrivatePort: number;
+  /**
+   * HUB_PANEL_MASK: the admin mask. Set = the panel lives under /<mask>/ on the public server only (the
+   * edge strips the prefix; the panel writes the base into index.html and scopes its cookie to it) and
+   * every request that matches no route answers the decoy. null = the panel at / (as before).
+   */
+  panelMask: string | null;
+  /** HUB_MASK_DECOY: what "no route" answers with a mask, like Traefik: 503 "no available server" (default) or 404. */
+  maskDecoy: 503 | 404;
 };
+
+/** First path segments the edge's system routes own (docs/PLAN.md "Edge v2"); a mask may not be one of them. */
+export const RESERVED_SEGMENTS = ['v1', 'hooks', 'node', 'healthz'];
+const MASK_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+/** HUB_PANEL_MASK → the mask (one path segment, without slashes) or null; anything else refuses to start. */
+export function parsePanelMask(raw: string | undefined): string | null {
+  const v = raw?.trim() ?? '';
+  if (!v) return null;
+  if (!MASK_RE.test(v)) throw new ConfigError('HUB_PANEL_MASK must be one path segment of 8-64 characters A-Z a-z 0-9 _ - (e.g. openssl rand -hex 12), without slashes');
+  if (RESERVED_SEGMENTS.includes(v.toLowerCase())) throw new ConfigError(`HUB_PANEL_MASK must not be a reserved path (${RESERVED_SEGMENTS.join(', ')})`);
+  return v;
+}
+
+export function parseMaskDecoy(raw: string | undefined): 503 | 404 {
+  const v = raw?.trim() ?? '';
+  if (v === '' || v === '503') return 503;
+  if (v === '404') return 404;
+  throw new ConfigError(`HUB_MASK_DECOY must be 503 or 404, got ${JSON.stringify(raw)}`);
+}
 
 /** Published host ports per chain: env name and default (docs/PLAN.md, "v2 contract"). */
 export const PUBLISH_PORTS: Record<ChainId, { env: string; port: number }> = {
@@ -139,5 +169,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, version = '0.0.
     publishPorts: Object.fromEntries(Object.entries(PUBLISH_PORTS).map(([c, p]) => [c, int(env, p.env, p.port)])) as Record<ChainId, number>,
     dragonflyPublishPort: int(env, 'DRAGONFLY_PUBLISH_PORT', 21640),
     panelUpstream: env.HUB_PANEL_UPSTREAM?.trim() || 'panel:8080',
+    edgePrivatePort: int(env, 'EDGE_PRIVATE_PUBLISH_PORT', 21000),
+    panelMask: parsePanelMask(env.HUB_PANEL_MASK),
+    maskDecoy: parseMaskDecoy(env.HUB_MASK_DECOY),
   };
 }

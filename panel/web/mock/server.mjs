@@ -403,22 +403,29 @@ const secret = (n = 32) => pickN(Math.random, B64, n);
 
 const systemRoutes = [
   ...CHAINS.map((c) => ({ id: `sys-v1-${c}`, host: '', path_prefix: `/v1/${c}/watch`, strip_prefix: true, upstream: `${compOf(c)}:${PORT_OF[c]}`, auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'project or admin token, checked by the indexer', updated_at: now() })),
-  { id: 'sys-hooks-sol', host: '', path_prefix: '/hooks/sol/', strip_prefix: true, upstream: 'sol-indexer:21041', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'Helius → /sol/helius[/n]', updated_at: now() },
-  { id: 'sys-hooks-ton', host: '', path_prefix: '/hooks/ton/', strip_prefix: true, upstream: 'ton-indexer:21042', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'tonapi → /ton/tonapi/<secret>', updated_at: now() },
-  { id: 'sys-node-sol', host: '', path_prefix: '/tron-node/walletsolidity/', strip_prefix: true, upstream: 'tron-node:8091', auth: 'token', auth_header: 'X-Node-Token', token_ids: [], allow_ips: [], enabled: true, note: 'NODE_TOKEN + panel tokens named node-*', updated_at: now() },
-  { id: 'sys-node', host: '', path_prefix: '/tron-node/wallet/', strip_prefix: true, upstream: 'tron-node:8090', auth: 'token', auth_header: 'X-Node-Token', token_ids: [], allow_ips: [], enabled: true, note: 'same', updated_at: now() },
-  { id: 'sys-panel', host: '', path_prefix: '/', strip_prefix: false, upstream: 'panel:8080', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'public server only, last', updated_at: now() },
+  { id: 'sys:hooks-solana', host: '', path_prefix: '/hooks/solana/', strip_prefix: true, upstream: 'sol-indexer:21041', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'Helius webhooks: /hooks/solana/helius[/n] → /sol/helius[/n] (the indexer checks its secret)', updated_at: now() },
+  { id: 'sys:hooks-ton', host: '', path_prefix: '/hooks/ton/', strip_prefix: true, upstream: 'ton-indexer:21042', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'TonAPI webhooks: /hooks/ton/tonapi/<secret> → /ton/tonapi/<secret>', updated_at: now() },
+  { id: 'sys:node-tron-walletsolidity', host: '', path_prefix: '/node/tron/walletsolidity/', strip_prefix: true, upstream: 'tron-node:8091', auth: 'token', auth_header: 'X-Node-Token', token_ids: ['env:NODE_TOKEN'], allow_ips: [], enabled: true, note: 'X-Node-Token: NODE_TOKEN env + panel tokens named node-* (strips /node/tron)', updated_at: now() },
+  { id: 'sys:node-tron-wallet', host: '', path_prefix: '/node/tron/wallet/', strip_prefix: true, upstream: 'tron-node:8090', auth: 'token', auth_header: 'X-Node-Token', token_ids: ['env:NODE_TOKEN'], allow_ips: [], enabled: true, note: 'X-Node-Token: NODE_TOKEN env + panel tokens named node-* (strips /node/tron)', updated_at: now() },
+  { id: 'sys:panel', host: '', path_prefix: '/0f3c9a1e7b2d4c6a/', strip_prefix: true, upstream: 'panel:8080', auth: 'none', auth_header: '', token_ids: [], allow_ips: [], enabled: true, note: 'public server only: the panel UI and /api (strips /0f3c9a1e7b2d4c6a; /0f3c9a1e7b2d4c6a → 308). Anything that matches no route answers 503 "no available server", like an empty proxy', updated_at: now() },
 ];
 
+// the shape of buildConnectInfo (src/server/projects.ts)
 function connectText(p, pub) {
   const on = Object.values(p.chains).filter((c) => c.enabled);
-  const lines = ['# indexer-hub: project ' + p.slug, `HUB_PROJECT=${p.slug}`, 'HUB_PROJECT_TOKEN=<PROJECT_TOKEN>'];
-  for (const c of on) lines.push(`HUB_${c.chain.toUpperCase()}_WATCH_URL=${pub ? `https://hub.example.com/v1/${c.chain}` : `http://10.0.5.1:${PORT_OF[c.chain] === 21040 ? 20040 : PORT_OF[c.chain]}`}`);
+  const lines = [
+    `# indexer-hub: ${p.name} (${p.slug}), ${pub ? 'public (https://hub.example.com)' : 'private network (10.0.5.1)'}`,
+    '# <PROJECT_TOKEN> / <DRAGONFLY_PASSWORD> were shown once; rotate them on the project page for new ones',
+    'INDEXER_ADMIN_TOKEN=<PROJECT_TOKEN>',
+    `INDEXER_TENANT=${p.slug}`,
+  ];
+  for (const c of on) lines.push(`INDEXER_URL_${c.chain.toUpperCase()}=${pub ? `https://hub.example.com/v1/${c.chain}` : `http://10.0.5.1:${PORT_OF[c.chain] === 21040 ? 20040 : PORT_OF[c.chain]}`}`);
   if (!pub) {
-    lines.push(`HUB_DRAGONFLY_URL=redis://${p.slug}:<DRAGONFLY_PASSWORD>@10.0.5.1:21640`);
-    for (const c of on) lines.push(`HUB_${c.chain.toUpperCase()}_STREAM=${c.stream}`);
+    for (const c of on) lines.push(`DEPOSITS_STREAM_${c.chain.toUpperCase()}=${c.stream}`);
+    lines.push(`STREAM_DRAGONFLY_URL=redis://${p.slug}:<DRAGONFLY_PASSWORD>@10.0.5.1:21640`);
   }
-  return lines.join('\n');
+  if (on.some((c) => c.chain === 'tron')) lines.push(`TRON_HTTP_ENDPOINTS=${pub ? 'https://hub.example.com' : 'http://10.0.5.1:21000'}/node/tron`, 'TRON_NODE_TOKEN=<NODE_TOKEN>');
+  return lines.join('\n') + '\n';
 }
 
 async function projectsApi(req, res, path, query, m) {

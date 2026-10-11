@@ -25,19 +25,23 @@ How it fits together, the contracts and the panel API: `docs/PLAN.md` (read "v2 
 
 ## Addresses
 
-There is one public subdomain on the edge, plus the private address of the host for the projects
-running on the same server.
+One public domain on the edge, `https://hub.example.net`, plus the private address of the host for the
+projects running on the same server (prefer it there: no TLS hop, no Traefik).
 
-| what | public `https://hub.<domain>` | private (same server) |
+| what | public `https://hub.example.net` | private `http://10.0.5.1:21000` (same server) |
 |---|---|---|
-| panel | `/` | — |
-| project API (`/watch`, `/watch/count`) | `/v1/<chain>/watch…` | `http://10.0.5.1:21000/v1/<chain>/…`, or the indexer directly: tron `:20040`, solana `:21041`, ton `:21042`, ethereum `:21043`, bsc `:21044`, polygon `:21045`, base `:21046`, arbitrum `:21047`, optimism `:21048` |
+| panel | `/<HUB_PANEL_MASK>/` only | — |
+| project API (`/watch`, `/watch/count`) | `/v1/<chain>/watch…` | `/v1/<chain>/watch…`, or the indexer directly: tron `:20040`, solana `:21041`, ton `:21042`, ethereum `:21043`, bsc `:21044`, polygon `:21045`, base `:21046`, arbitrum `:21047`, optimism `:21048` |
 | deposit streams | — (not public) | `redis://<project>:<password>@10.0.5.1:21640` |
-| webhooks | `/hooks/sol/helius`, `/hooks/ton/tonapi` | — |
-| TRON node (header `X-Node-Token`) | `/tron-node/wallet/…`, `/tron-node/walletsolidity/…` | — |
+| webhooks | `/hooks/solana/helius`, `/hooks/ton/tonapi` | — |
+| TRON node (header `X-Node-Token`) | `/node/tron/wallet/…`, `/node/tron/walletsolidity/…` | the same paths |
 
 `<chain>` is one of `tron`, `solana`, `ton`, `ethereum`, `bsc`, `polygon`, `base`, `arbitrum`,
 `optimism`, the same names as `deposit_address.network`.
+
+**Admin mask.** With `HUB_PANEL_MASK` set, the panel answers only under that secret path. Everything on the
+public domain that is no route, `/` included, answers like an empty Traefik (503 `no available server`),
+so nobody learns that a panel exists. The API, webhook and node paths work as listed.
 
 ## Projects
 
@@ -68,14 +72,15 @@ Accounts for the panel exist only through the CLI in the panel container (Coolif
    - `HUB_MASTER_KEY`, `HUB_INTERNAL_TOKEN`, `HUB_DRAGONFLY_PASSWORD` (each `openssl rand -hex 32`).
      **Never change `HUB_MASTER_KEY`** and keep a copy outside Coolify.
    - `*_INDEXER_ADMIN_TOKEN` for each of the nine indexers.
-   - `HUB_PUBLIC_HOST`.
+   - `HUB_PUBLIC_HOST=hub.example.net` and `HUB_PANEL_MASK` (`openssl rand -hex 12`; the panel is then at
+     `https://hub.example.net/<mask>/`, keep the link).
    - Provider keys (Helius, tonapi, QuickNode URLs, or later in the panel as modes).
    - `HELIUS_WEBHOOK_URL` / `TONAPI_WEBHOOK_URL` (`https://<HUB_PUBLIC_HOST>/hooks/…`) with their secrets.
    - `NODE_TOKEN`.
    
    Leave `HUB_PROJECT` empty.
-3. Domains: set **only** `edge` → `https://hub.<domain>:8080`. No other service gets a domain.
-4. Deploy, then in the panel container: `hub user add <login>`.
+3. Domains: set **only** `edge` → `https://hub.example.net:8080`. No other service gets a domain.
+4. Deploy, then in the panel container: `hub user add <login>`, and log in at `https://hub.example.net/<mask>/`.
 5. Backups: the `panel_data` volume (projects, encrypted DB URLs, deposit history) together with
    `HUB_MASTER_KEY`, and the `dragonfly` volume. On Coolify, volumes are named `<resource uuid>_<name>`.
 
@@ -88,9 +93,10 @@ The hub replaces these Coolify resources on prod-host (checked 2026-10-11):
 - `solana-wallet-indexer` (`:21041`) + `solana-dragonfly` (`:17115`), `ton-wallet-indexer` (`:21042`) +
   `ton-dragonfly` (`:17125`), zenith only, webhooks on `hooks.app-zenith.example`.
 
-No EVM indexer runs there yet. Keeping the two old domains on the edge (`HUB_NODE_HOST`, `HUB_HOOKS_HOST`)
-means the wallets and the Helius / tonapi webhooks need no change; the indexers adopt the existing
-webhooks because the URL is the same.
+No EVM indexer runs there yet. Everything moves to `hub.example.net`; the old domains
+(`tron-node.example.net`, `tron-indexer.example.net`, `hooks.app-zenith.example`) go away with the old
+resources. The wallets keep their `X-Node-Token` (the hub's `NODE_TOKEN` is the gateway's) and change only
+the URL; the webhooks get new URLs, so the old ones are deleted at Helius and tonapi.
 
 ### A. Before the window (nothing in production changes)
 1. Create the Coolify resource (see Coolify above). Four ports are still held by the old resources, so
@@ -98,48 +104,58 @@ webhooks because the URL is the same.
    `TRON_INDEXER_PUBLISH_PORT=30040`, `SOL_INDEXER_PUBLISH_PORT=31041`, `TON_INDEXER_PUBLISH_PORT=31042`,
    `P2P_PORT=30018`, `PUMPFUN_OBSERVER_PUBLISH_PORT=31220`.
    Switch everything off: `TRON_NODE_DISABLED=1` and every `*_INDEXER_DISABLED=1`.
-   Domain: only `edge` → `https://hub.<domain>:8080`.
+   Domain: only `edge` → `https://hub.example.net:8080`. Set `HUB_PUBLIC_HOST=hub.example.net` and
+   `HUB_PANEL_MASK` (`openssl rand -hex 12`).
 2. Copy from the old resources: `NODE_TOKEN` (the gateway's, so the wallets keep theirs), `HELIUS_API_KEY`,
-   `HELIUS_RPC_URL`, `HELIUS_WEBHOOK_SECRET`, `HELIUS_WEBHOOK_URL=https://hooks.app-zenith.example/sol/helius`,
-   `TONAPI_KEY`, `TONAPI_WEBHOOK_SECRET`, `TONAPI_WEBHOOK_URL=https://hooks.app-zenith.example/ton/tonapi`,
+   `HELIUS_RPC_URL`, `HELIUS_WEBHOOK_SECRET`, `TONAPI_KEY`, `TONAPI_WEBHOOK_SECRET`,
+   `HELIUS_WEBHOOK_URL=https://hub.example.net/hooks/solana/helius`, `TONAPI_WEBHOOK_URL=https://hub.example.net/hooks/ton/tonapi`,
    `TONAPI_RPS=10`. Optional: `ETHEREUM_RPC_URLS`, `BSC_RPC_URLS` (public RPCs otherwise).
-3. Deploy. In the `panel` terminal: `hub user add <login>`; log in at `https://hub.<domain>`.
-4. Import the projects with their current tenant ids (DB URLs as in the old tron-indexer's env):
+3. Deploy. In the `panel` terminal: `hub user add <login>`; log in at `https://hub.example.net/<mask>/`.
+   `https://hub.example.net/` answers 503 `no available server` on purpose.
+4. Import the two projects that move (meridian is switched off and stays behind). polaris is tenant 0 on
+   every chain, ready for when it accepts more than TRON (a chain with no addresses yet just loads 0);
+   zenith is tenant 1. DB URLs as in the old tron-indexer's env:
    ```
-   MERIDIAN_DB='postgres://…/meridian_db' hub project import meridian --chain tron:0 --db-url-env MERIDIAN_DB
-   POLARIS_DB='postgres://…/polaris_db'   hub project import polaris  --chain tron:1 --db-url-env POLARIS_DB
-   ZENITH_DB='postgres://…/zenith_db'     hub project import zenith   --chain tron:2 --chain solana:0 --chain ton:0 \
-                                            --chain ethereum:0 --chain bsc:0 --db-url-env ZENITH_DB
+   POLARIS_DB='postgres://…/polaris_db' hub project import polaris --chain tron:0 --chain solana:0 --chain ton:0 \
+     --chain ethereum:0 --chain bsc:0 --chain polygon:0 --chain base:0 --chain arbitrum:0 --chain optimism:0 \
+     --db-url-env POLARIS_DB
+   ZENITH_DB='postgres://…/zenith_db' hub project import zenith --chain tron:1 --chain solana:1 --chain ton:1 \
+     --chain ethereum:1 --chain bsc:1 --db-url-env ZENITH_DB
    ```
    Save the printed token and Dragonfly password of each. In the panel, Chains → Test on every chain.
+   The ids differ from the old indexers (zenith was 0 on Solana and TON, 2 on TRON). Only Solana keys
+   depend on the id, which the import below renames.
 
 ### B. The window
 1. **Stop the old indexers** (Coolify → Stop): `tron-indexer`, `solana-wallet-indexer`, `ton-wallet-indexer`.
    Leave their Dragonflies running.
-2. **Copy their state** in the `panel` terminal, dry run first, for each of the three Dragonflies:
+2. **Copy their state** in the `panel` terminal. Run each line with `--dry-run` first, look, then without:
    ```
-   OLD='redis://default:<pw>@203.0.113.10:3154' hub dragonfly import --from-env OLD --dry-run
-   OLD='redis://default:<pw>@203.0.113.10:3154' hub dragonfly import --from-env OLD
+   OLD='redis://default:<pw>@203.0.113.10:3154' hub dragonfly import --from-env OLD \
+     --match 'tron:cursor:*' --match 'tron:deposits:polaris' --match 'tron:deposits:zenith'
+   OLD='redis://default:<pw>@203.0.113.10:17115' hub dragonfly import --from-env OLD \
+     --match 'solana:*' --rename 'solana:seen:=solana:seen:zenith:'
+   OLD='redis://default:<pw>@203.0.113.10:17125' hub dragonfly import --from-env OLD --match 'ton:*'
    ```
-   Then `:17115` (Solana) and `:17125` (TON). These carry the TRON cursor, the seen markers and the deposit
-   streams with the consumer groups (polaris's group is `polaris`), so nothing is skipped or re-sent.
+   These carry the TRON cursor, the deposit streams with their consumer groups (polaris's group is
+   `polaris`) and the seen markers, so nothing is skipped or re-sent. Solana's seen markers belong to
+   tenant 0 without a namespace; zenith becomes tenant 1, whose markers carry its name, hence `--rename`.
+   meridian's stream stays behind.
 3. **Stop the old node gracefully:** on the host `docker stop -t 300 <old tron-node container>`, then Stop the
    `tron-lite-node` resource. A 10 s stop can corrupt the database.
-4. **Hub env:** `P2P_PORT=20018` (the existing `config.conf` listens there), `HUB_NODE_HOST=tron-node.example.net`,
-   `HUB_HOOKS_HOST=hooks.app-zenith.example`. Remove those two domains from the old resources and add them to
-   `edge`: `https://hub.<domain>:8080,https://tron-node.example.net:8080,https://hooks.app-zenith.example:8080`.
-   Redeploy.
+4. **Hub env:** `P2P_PORT=20018` (the existing `config.conf` listens there). Redeploy.
 5. **Switch on in the panel:** tron-node (log: "snapshot already present", then java-tron syncs from where it
    stopped; java-tron goes 4.8.2.1 → 4.8.2.3, same database), then tron, sol, ton, ethereum, bsc indexers.
-   Routes: the seeded `tron-node.example.net/wallet/` and `hooks.app-zenith.example/sol/`, `/ton/` are there.
-6. **Point the payments at the hub** (redeploy each). `DRAGONFLY_URL` stays on the project's own Dragonfly.
-   - meridian, polaris: `STREAM_DRAGONFLY_URL=redis://<slug>:<pw>@10.0.5.1:21640`,
+   SOL and TON register their webhooks on the new URLs at start.
+6. **Point the projects at the hub** (redeploy each). `DRAGONFLY_URL` stays on the project's own Dragonfly.
+   - polaris payments: `STREAM_DRAGONFLY_URL=redis://polaris:<pw>@10.0.5.1:21640`,
      `INDEXER_URL=http://10.0.5.1:21000/v1/tron`, `INDEXER_ADMIN_TOKEN=<project token>`.
    - zenith payments: `STREAM_DRAGONFLY_URL=redis://zenith:<pw>@10.0.5.1:21640`, delete
      `STREAM_DRAGONFLY_URL_TRON|SOLANA|TON` and `INDEXER_ADMIN_TOKEN_TRON`, `INDEXER_ADMIN_TOKEN=<project token>`,
      `INDEXER_URL_TRON|SOLANA|TON=http://10.0.5.1:21000/v1/tron|solana|ton`.
    - zenith backend: the same `INDEXER_URL_*` and token, and `INDEXER_TENANT=zenith` (it says `appzenith`).
-   - Wallets: nothing (same node domain and token).
+   - The wallets (polaris, zenith): `TRON_HTTP_ENDPOINTS=http://10.0.5.1:21000/node/tron`;
+     `TRON_NODE_TOKEN` stays.
 7. **Check:** the project pages (watched counts, indexer state), payments logs (consumer reading, no count
    drift), a small test deposit per chain if possible.
 8. **Prune the node** once it follows the chain: TRON node page → Prune. The node stops, the Toolkit cuts a
@@ -148,7 +164,8 @@ webhooks because the URL is the same.
    (e.g. 300) for the daily automatic prune.
 
 ### C. Afterwards
-Delete the old resources and their three Dragonflies after a day. To accept ETH/BSC, zenith needs
+Delete the old webhooks (URL on `hooks.app-zenith.example`) in the Helius dashboard and at tonapi, or both
+sets keep being billed. Delete the old resources and their three Dragonflies after a day. To accept ETH/BSC, zenith needs
 `PAYMENTS_NETWORKS=…,ethereum,bsc`, `INDEXER_URL_ETHEREUM|BSC` and the admin switch.
 
 If the cursors were not imported: TRON starts at the current block, so set `TRON_START_BLOCK` (panel →

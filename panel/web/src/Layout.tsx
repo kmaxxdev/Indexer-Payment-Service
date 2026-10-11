@@ -1,6 +1,7 @@
 import { A, type RouteSectionProps, useLocation, useNavigate } from '@solidjs/router';
 import { createSignal, For, type JSX, Match, onMount, Show, Switch } from 'solid-js';
 import { api, ApiError, onUnauthorized } from './api';
+import { appPath } from './base';
 import { lang, setLang, t, type Key } from './i18n';
 import { setTheme, theme } from './theme';
 import { ApplyBar } from './apply';
@@ -15,8 +16,9 @@ export function App(props: RouteSectionProps) {
   const location = useLocation();
   onUnauthorized(() => {
     setMe(null);
-    if (location.pathname === '/login') return;
-    const next = location.pathname + location.search;
+    const path = appPath(location.pathname); // the router's pathname includes the base (the admin mask)
+    if (path === '/login') return;
+    const next = path + location.search;
     navigate(`/login${next && next !== '/' ? `?next=${encodeURIComponent(next)}` : ''}`, { replace: true });
   });
   return (

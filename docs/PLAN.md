@@ -259,13 +259,16 @@ The six EVM services run the same `indexers/evm` image with `EVM_CHAIN=<chain>`.
   - migration 4 adds `project_chains.service_sql` (NULL = default, `''` = off);
   - `deposits(...)` (see the types), `UNIQUE(chain, tenant, txid, log_index, to_addr)`.
 - **Slug:** `^[a-z][a-z0-9]{1,31}$`. It is the tenant name (`TENANT_<id>_NAME`), the default stream suffix
-  and the Dragonfly ACL user. Existing tenants are `meridian`, `polaris` and `zenith`.
+  and the Dragonfly ACL user. The projects moving in are `polaris` and `zenith` (meridian is switched off).
 - **`tenant_id`:**
   - Unique per chain and never changed once set: SOL `seen` keys depend on `id == 0`.
   - A new chain gets the lowest free id for that chain. The import CLI sets ids explicitly.
   - An id freed by a deleted project can be reused. The SOL `seen` markers of an old tenant 0 expire
     after 7 days, so wait that long before giving id 0 on solana to a new project.
-  - Current ids: tron meridian=0, polaris=1, zenith=2; solana zenith=0; ton zenith=0.
+  - Ids at the move: polaris=0 on every chain, zenith=1 (tron, solana, ton, ethereum, bsc). The old indexers
+    had tron meridian=0, polaris=1, zenith=2 and solana/ton zenith=0. Only Solana keys depend on the id
+    (`solana:seen:<sig>:<i>` for id 0, `solana:seen:<name>:<sig>:<i>` otherwise), so the import renames
+    zenith's markers (`hub dragonfly import --rename 'solana:seen:=solana:seen:zenith:'`).
 - **Defaults per chain:**
   - `sql`: `SELECT address FROM deposit_address WHERE network='<chain>' AND status='ACTIVE'`.
   - `wallets_sql`: `SELECT address, "createdAt" AS created_at, label, status FROM deposit_address WHERE
@@ -313,37 +316,47 @@ The six EVM services run the same `indexers/evm` image with `EVM_CHAIN=<chain>`.
 
 ### Edge v2
 The panel builds two Caddy servers:
-- `public` on `:8080`, which is the only Coolify domain, `https://hub.<domain>:8080`.
+- `public` on `:8080`, which is the only Coolify domain, `https://hub.example.net:8080`.
 - `private` on `:8081`, published on `${HUB_BIND_IP}:21000`.
 
 System routes are generated, never stored, and listed read-only in GET /api/routes as `system`. Their ids
-are `sys:v1-<chain>`, `sys:hooks-*`, `sys:tron-node-*` and `sys:panel`. Order on each server:
-1. `/healthz`;
+are `sys:v1-<chain>`, `sys:hooks-*`, `sys:node-tron-*` and `sys:panel`. Order on each server:
+1. `/healthz` (public: loopback only, for the edge's own healthcheck);
 2. user routes bound to a host;
 3. system routes;
-4. user routes for any host;
-5. the panel (public server only);
-6. 404.
+4. the rest of `/v1/*`, `/hooks/*`, `/node/*`: 404 (public with a mask: the decoy);
+5. public with a mask: `/<mask>` → 308 to `/<mask>/`, then `/<mask>/*` → the panel (prefix stripped; matched
+   case-sensitively, before the any-host user routes so none can hide it);
+6. user routes for any host;
+7. public without a mask: the panel as the catch-all;
+8. 404 (public with a mask: the decoy; the public server also drops the `Server` header then).
 
 | path | upstream | notes |
 |---|---|---|
 | `/v1/<chain>/watch*` | `<component>:<port>`, strip `/v1/<chain>` | the indexer checks the token (project or admin) |
-| `/hooks/sol/*` | `sol-indexer:21041`, strip `/hooks` | Helius → `/sol/helius[/n]` |
-| `/hooks/ton/*` | `ton-indexer:21042`, strip `/hooks` | tonapi → `/ton/tonapi/<secret>` |
-| `/tron-node/walletsolidity/*` | `tron-node:8091`, strip `/tron-node` | header `X-Node-Token`, tokens: `NODE_TOKEN` env + panel tokens named `node-*` |
-| `/tron-node/wallet/*` | `tron-node:8090`, strip `/tron-node` | same |
-| `/` (public server only, last) | `panel:8080` | the panel UI and `/api` |
+| `/hooks/solana/*` | `sol-indexer:21041`, `/hooks/solana/` → `/sol/` | Helius → `/sol/helius[/n]` |
+| `/hooks/ton/*` | `ton-indexer:21042`, `/hooks/ton/` → `/ton/` | tonapi → `/ton/tonapi/<secret>` |
+| `/node/tron/walletsolidity/*` | `tron-node:8091`, strip `/node/tron` | header `X-Node-Token`, tokens: `NODE_TOKEN` env + panel tokens named `node-*` |
+| `/node/tron/wallet/*` | `tron-node:8090`, strip `/node/tron` | same |
+| `/<HUB_PANEL_MASK>/*` (public server only) | `panel:8080`, strip `/<mask>` | the panel UI and `/api`; the panel rewrites `<base href>` in index.html at runtime, the session cookie is `__Secure-hub_session` with `Path=/<mask>/` |
+
+**Admin mask.** `HUB_PANEL_MASK` (one segment, `^[A-Za-z0-9_-]{8,64}$`, not `v1`/`hooks`/`node`/`healthz`)
+puts the panel under a secret path, as the app-zenith and Falcon admins do. With it set, anything on the
+public server that is no route answers the way an empty Traefik would: 503 `no available server`, or
+404 `404 page not found` with `HUB_MASK_DECOY=404`. A bare `https://hub.example.net/` reveals nothing.
+Empty mask: the panel at `/` and plain 404s (development, tests).
 
 Env:
-`HUB_PUBLIC_HOST` (e.g. `hub.example.com`) and `HUB_PRIVATE_ADDR` (default `10.0.5.1`), used for the
-connect snippets.
+`HUB_PUBLIC_HOST` (`hub.example.net`) and `HUB_PRIVATE_ADDR` (default `10.0.5.1`), used for the
+connect snippets; `HUB_PANEL_MASK`, `HUB_MASK_DECOY`.
 
 ### CLI additions
 - `hub project add <slug> [--name N]` prints the token and the Dragonfly password once.
 - `hub project import <slug> --chain tron:2 --chain solana:0 … [--db-url-env VAR]` creates the rows with
   fixed tenant ids. The DB URL is taken from the named env var so it never appears in shell history.
-- `hub dragonfly import --from <redis-url> [--match 'tron:*' …] [--dry-run]` copies keys with SCAN + DUMP +
-  RESTORE (REPLACE off by default; existing keys are skipped and reported).
+- `hub dragonfly import --from <redis-url> [--match 'tron:*' …] [--rename <from>=<to> …] [--dry-run]` copies
+  keys with SCAN + DUMP + RESTORE (REPLACE off by default; existing keys are skipped and reported). A key
+  starting with `<from>` is restored under `<to>` + the rest of its name.
 
 ## Plan
 1. ✅ Skeleton: copy code, PLAN (this file)
@@ -380,7 +393,7 @@ connect snippets.
     - the deposits table is never pruned;
     - `+info` lets project users read server INFO;
     - (resolved) a changed `HUB_DRAGONFLY_PASSWORD` vs the saved aclfile is handled by `stores/dragonfly/start.sh`.
-  - Edge: anything else under /v1/, /hooks/ or /tron-node/ is a 404 (never the panel).
+  - Edge: anything else under /v1/, /hooks/ or /node/ is a 404 (never the panel).
   - End-to-end run in a throwaway compose project (panel, edge, dragonfly, ethereum-indexer on publicnode, a
     Postgres stub), with no production env:
     - project created via the API; the overlay gave the indexer its tenant and it cold-loaded 3 addresses;

@@ -78,7 +78,7 @@ async function main(): Promise<void> {
     log.info(`internal API on :${i.port}`),
   );
   const pub = serve({ fetch: createApp({ cfg, db, hub, edge, users, log, projects, projectDb, recorder }).fetch, port: cfg.port, hostname: cfg.host }, (i) =>
-    log.info(`panel ${cfg.version} on :${i.port} (web ${cfg.webDir})`),
+    log.info(`panel ${cfg.version} on :${i.port} (web ${cfg.webDir}; ${cfg.panelMask ? `under the admin mask, decoy ${cfg.maskDecoy}` : 'at /, no admin mask'})`),
   );
 
   let stopped = false;

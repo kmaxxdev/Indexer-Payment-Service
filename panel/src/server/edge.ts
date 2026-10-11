@@ -12,6 +12,8 @@ export type EdgeRoute = {
   strip_prefix: boolean;
   /** Strip this instead of the whole path_prefix (system routes: /v1/<chain>/watch strips /v1/<chain>). */
   strip_path?: string;
+  /** Put this where the stripped prefix was (system routes: /hooks/solana/… → /sol/…). */
+  replace_with?: string;
   upstream: string;
   auth: 'none' | 'token';
   auth_header: string;
@@ -62,9 +64,19 @@ export type BuildOptions = {
   trustedProxies?: string[];
   /** Generated routes (any host) placed after the host-bound user routes. */
   system?: EdgeRoute[];
-  /** The public server's catch-all (the panel UI + /api); null = none. */
+  /** The panel UI + /api on the public server; null = none. */
   panelUpstream?: string | null;
+  /**
+   * The admin mask (one path segment, validated by config.ts): the panel only under /<mask>/ (prefix
+   * stripped), /<mask> → 308, and every public request that matches no route answers `decoy`. null =
+   * the panel is the public catch-all.
+   */
+  panelMask?: string | null;
+  /** What "no route" answers on the public server with a mask (default 503). */
+  decoy?: 503 | 404;
 };
+
+const escapeRe = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function compileRoute(r: EdgeRoute, tokenValues: Map<string, string>): Record<string, unknown> {
   const match: Record<string, unknown> = {};
@@ -94,7 +106,8 @@ function compileRoute(r: EdgeRoute, tokenValues: Map<string, string>): Record<st
   const handle: unknown[] = [];
   if (r.auth === 'token') handle.push({ handler: 'headers', request: { delete: [r.auth_header || 'X-Hub-Token'] } });
   const strip = r.strip_path !== undefined ? stripPrefixOf(r.strip_path) : r.strip_prefix ? stripPrefixOf(r.path_prefix) : '';
-  if (strip) handle.push({ handler: 'rewrite', strip_path_prefix: strip });
+  if (strip && r.replace_with) handle.push({ handler: 'rewrite', path_regexp: [{ find: `^${escapeRe(strip)}`, replace: stripPrefixOf(r.replace_with) }] });
+  else if (strip) handle.push({ handler: 'rewrite', strip_path_prefix: strip });
   const up = parseUpstream(r.upstream);
   handle.push({
     handler: 'reverse_proxy',
@@ -109,30 +122,90 @@ function compileRoute(r: EdgeRoute, tokenValues: Map<string, string>): Record<st
   };
 }
 
-const HEALTHZ = { match: [{ path: ['/healthz'] }], handle: [{ handler: 'static_response', status_code: 200, body: 'ok' }], terminal: true };
+const ok = { handler: 'static_response', status_code: 200, body: 'ok' };
+const HEALTHZ = { match: [{ path: ['/healthz'] }], handle: [ok], terminal: true };
+/** The public /healthz answers only the edge's own HEALTHCHECK (wget 127.0.0.1:8080, edge/Dockerfile); the
+ *  immediate peer, never X-Forwarded-For. Anything else asking is "no route". */
+const HEALTHZ_LOOPBACK = { match: [{ path: ['/healthz'], remote_ip: { ranges: ['127.0.0.0/8', '::1/128'] } }], handle: [ok], terminal: true };
 const NOT_FOUND = { handle: [{ handler: 'static_response', status_code: 404, body: 'not found' }], terminal: true };
-/** Prefixes owned by the system routes: anything under them that no system route took is a 404, never the
- *  panel or a host-less user route (e.g. /v1/ethereum/status). */
-const RESERVED_NOT_FOUND = { match: [{ path: ['/v1/*', '/hooks/*', '/tron-node/*'] }], ...NOT_FOUND };
+/** Prefixes owned by the system routes: anything under them that no system route took is "no route", never
+ *  the panel or a host-less user route (e.g. /v1/ethereum/status). */
+export const RESERVED_PATHS = ['/v1/*', '/hooks/*', '/node/*'];
+
+/** Exactly what Traefik answers (Go's http.Error): an empty proxy, nothing behind it. */
+export const DECOYS = {
+  503: 'no available server\n',
+  404: '404 page not found\n',
+} as const;
+function decoy(status: 503 | 404): Record<string, unknown> {
+  return {
+    handle: [
+      {
+        handler: 'static_response',
+        status_code: status,
+        headers: { 'Content-Type': ['text/plain; charset=utf-8'], 'X-Content-Type-Options': ['nosniff'] },
+        body: DECOYS[status],
+      },
+    ],
+    terminal: true,
+  };
+}
+
+/** Caddy's own `Server: Caddy` (and an upstream's) would tell the decoy apart from Traefik's answer. */
+const NO_SERVER_HEADER = { handle: [{ handler: 'headers', response: { delete: ['Server'], deferred: true } }] };
+
+/** The panel under /<mask>/: /<mask> → 308 /<mask>/, /<mask>/… → the panel with /<mask> stripped. Matched
+ *  with a case-sensitive regexp (Caddy's `path` matcher ignores case). */
+function maskedPanel(mask: string, dial: string): Record<string, unknown>[] {
+  return [
+    {
+      match: [{ path_regexp: { pattern: `^/${escapeRe(mask)}$` } }],
+      handle: [{ handler: 'static_response', status_code: 308, headers: { Location: [`/${mask}/`] } }],
+      terminal: true,
+    },
+    {
+      match: [{ path_regexp: { pattern: `^/${escapeRe(mask)}/` } }],
+      handle: [
+        { handler: 'rewrite', strip_path_prefix: `/${mask}` },
+        { handler: 'reverse_proxy', upstreams: [{ dial }] },
+      ],
+      terminal: true,
+    },
+  ];
+}
 
 /**
  * Caddy JSON config with two servers (docs/PLAN.md, "Edge v2"):
- * - `public` (:8080, the Coolify domain): /healthz, host-bound user routes, system routes, 404 for the
- *   rest of /v1/, /hooks/, /tron-node/, host-less user routes, the panel catch-all, 404;
- * - `private` (:8081, published on HUB_BIND_IP): the same without the panel catch-all.
+ * - `public` (:8080, the Coolify domain), in order: /healthz (loopback only), host-bound user routes,
+ *   system routes, "no route" for the rest of /v1/, /hooks/, /node/, then
+ *   - with a mask: the panel under /<mask>/, host-less user routes, the decoy (503/404 like Traefik);
+ *   - without: host-less user routes, the panel catch-all, 404;
+ * - `private` (:8081, published on HUB_BIND_IP): /healthz, host-bound user routes, system routes, 404 for
+ *   the rest of the reserved prefixes, host-less user routes, 404 (no panel, no decoy).
  * User routes are sorted longest prefix first. `tokenValues` maps a token id to its plain value; a
  * token route whose tokens are all unknown answers 401 to everyone (fail closed).
  */
 export function buildCaddyConfig(routes: EdgeRoute[], tokenValues: Map<string, string>, opts: BuildOptions): Record<string, unknown> {
   const user = sortRoutes(routes.filter((x) => x.enabled));
-  const common = [
-    HEALTHZ,
-    ...user.filter((r) => r.host).map((r) => compileRoute(r, tokenValues)),
-    ...sortRoutes((opts.system ?? []).filter((x) => x.enabled)).map((r) => compileRoute(r, tokenValues)),
-    ...(opts.system?.length ? [RESERVED_NOT_FOUND] : []),
-    ...user.filter((r) => !r.host).map((r) => compileRoute(r, tokenValues)),
+  const hostBound = user.filter((r) => r.host).map((r) => compileRoute(r, tokenValues));
+  const system = sortRoutes((opts.system ?? []).filter((x) => x.enabled)).map((r) => compileRoute(r, tokenValues));
+  const anyHost = user.filter((r) => !r.host).map((r) => compileRoute(r, tokenValues));
+  const reserved = (miss: Record<string, unknown>) => (opts.system?.length ? [{ match: [{ path: RESERVED_PATHS }], ...miss }] : []);
+  const mask = opts.panelMask || null;
+  const dial = opts.panelUpstream ? parseUpstream(opts.panelUpstream).dial : null;
+  const miss = mask ? decoy(opts.decoy ?? 503) : NOT_FOUND;
+  const publicRoutes = [
+    ...(mask ? [NO_SERVER_HEADER] : []),
+    HEALTHZ_LOOPBACK,
+    ...hostBound,
+    ...system,
+    ...reserved(miss),
+    ...(mask && dial ? maskedPanel(mask, dial) : []),
+    ...anyHost,
+    ...(!mask && dial ? [{ handle: [{ handler: 'reverse_proxy', upstreams: [{ dial }] }], terminal: true }] : []),
+    miss,
   ];
-  const panel = opts.panelUpstream ? [{ handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: parseUpstream(opts.panelUpstream).dial }] }], terminal: true }] : [];
+  const privateRoutes = [HEALTHZ, ...hostBound, ...system, ...reserved(NOT_FOUND), ...anyHost, NOT_FOUND];
   const server = (listen: string, list: unknown[]) => ({
     listen: [listen],
     automatic_https: { disable: true },
@@ -146,8 +219,8 @@ export function buildCaddyConfig(routes: EdgeRoute[], tokenValues: Map<string, s
     apps: {
       http: {
         servers: {
-          public: server(opts.publicListen ?? ':8080', [...common, ...panel, NOT_FOUND]),
-          private: server(opts.privateListen ?? ':8081', [...common, NOT_FOUND]),
+          public: server(opts.publicListen ?? ':8080', publicRoutes),
+          private: server(opts.privateListen ?? ':8081', privateRoutes),
         },
       },
     },

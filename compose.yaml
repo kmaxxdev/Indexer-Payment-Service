@@ -3,7 +3,7 @@
 # docs/PLAN.md has the architecture ("v2 contract" first); README.md the Coolify setup and the migration.
 #
 # Coolify domain: ONLY the edge → https://hub.<domain>:8080. The edge routes the panel (/), the projects'
-# API (/v1/<chain>/watch…), the webhooks (/hooks/sol, /hooks/ton) and the TRON node (/tron-node/…).
+# API (/v1/<chain>/watch…), the webhooks (/hooks/solana, /hooks/ton) and the TRON node (/node/tron/…).
 #
 # Published on the host's private address (HUB_BIND_IP, 10.0.5.1) for the projects on this server: the
 # edge's private listener (21000), the shared Dragonfly (21640, one ACL user per project) and every
@@ -70,6 +70,10 @@ services:
       # for the projects' connect snippets: the public host (hub.<domain>) and the private address
       HUB_PUBLIC_HOST: ${HUB_PUBLIC_HOST:-}
       HUB_PRIVATE_ADDR: ${HUB_BIND_IP:-10.0.5.1}
+      # the admin mask: the panel only under https://<HUB_PUBLIC_HOST>/<mask>/; everything else that is no
+      # route answers like an empty proxy (503 "no available server", or HUB_MASK_DECOY=404)
+      HUB_PANEL_MASK: ${HUB_PANEL_MASK:-}
+      HUB_MASK_DECOY: ${HUB_MASK_DECOY:-503}
       # extra domains pointed at the edge (optional; seeded as editable routes on the first boot)
       HUB_NODE_HOST: ${HUB_NODE_HOST:-}
       HUB_HOOKS_HOST: ${HUB_HOOKS_HOST:-}
@@ -202,7 +206,7 @@ services:
       INDEXER_BACKFILL_BLOCKS: ${TRON_INDEXER_BACKFILL_BLOCKS:-1500}
     ports: ["${HUB_BIND_IP:-10.0.5.1}:${TRON_INDEXER_PUBLISH_PORT:-20040}:21040"]
 
-  # ── Solana (Helius webhooks → https://<hub>/hooks/sol/helius) ─────────────────────────────────
+  # ── Solana (Helius webhooks → https://<hub>/hooks/solana/helius) ─────────────────────────────────
   sol-indexer:
     <<: *indexer
     build: { context: ., dockerfile: indexers/sol/Dockerfile }

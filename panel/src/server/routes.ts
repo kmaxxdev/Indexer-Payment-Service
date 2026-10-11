@@ -278,33 +278,39 @@ export class EdgeService {
   }
 
   // ── system routes (generated, never stored) ──
-  /** Tokens the /tron-node/* system routes accept: env NODE_TOKEN and panel tokens named node-*. */
+  /** Tokens the /node/tron/* system routes accept: env NODE_TOKEN and panel tokens named node-*. */
   nodeTokenIds(): string[] {
     return this.tokens()
       .filter((t) => (t.source === 'env' && t.id === this.envTokenId('NODE_TOKEN')) || (t.source === 'panel' && t.name.startsWith('node-')))
       .map((t) => t.id);
   }
 
-  /** docs/PLAN.md "Edge v2": /v1/<chain>/watch*, /hooks/{sol,ton}/*, /tron-node/{walletsolidity,wallet}/* (any host, both servers). */
+  /** docs/PLAN.md "Edge v2": /v1/<chain>/watch*, /hooks/{solana,ton}/*, /node/tron/{walletsolidity,wallet}/* (any host, both servers). */
   systemEdgeRoutes(): EdgeRoute[] {
     const base = { host: '', strip_prefix: true, auth: 'none' as const, auth_header: 'X-Hub-Token', token_ids: [] as string[], allow_ips: [] as string[], enabled: true };
     const nodeAuth = { auth: 'token' as const, auth_header: 'X-Node-Token', token_ids: this.nodeTokenIds() };
     return [
       ...CHAINS.map((c) => ({ ...base, id: `sys:v1-${c.chain}`, path_prefix: `/v1/${c.chain}/watch`, strip_path: `/v1/${c.chain}`, upstream: `${c.component}:${c.port}` })),
-      { ...base, id: 'sys:hooks-sol', path_prefix: '/hooks/sol/', strip_path: '/hooks', upstream: 'sol-indexer:21041' },
-      { ...base, id: 'sys:hooks-ton', path_prefix: '/hooks/ton/', strip_path: '/hooks', upstream: 'ton-indexer:21042' },
-      { ...base, ...nodeAuth, id: 'sys:tron-node-walletsolidity', path_prefix: '/tron-node/walletsolidity/', strip_path: '/tron-node', upstream: 'tron-node:8091' },
-      { ...base, ...nodeAuth, id: 'sys:tron-node-wallet', path_prefix: '/tron-node/wallet/', strip_path: '/tron-node', upstream: 'tron-node:8090' },
+      { ...base, id: 'sys:hooks-solana', path_prefix: '/hooks/solana/', strip_path: '/hooks/solana', replace_with: '/sol', upstream: 'sol-indexer:21041' },
+      { ...base, id: 'sys:hooks-ton', path_prefix: '/hooks/ton/', strip_path: '/hooks/ton', replace_with: '/ton', upstream: 'ton-indexer:21042' },
+      { ...base, ...nodeAuth, id: 'sys:node-tron-walletsolidity', path_prefix: '/node/tron/walletsolidity/', strip_path: '/node/tron', upstream: 'tron-node:8091' },
+      { ...base, ...nodeAuth, id: 'sys:node-tron-wallet', path_prefix: '/node/tron/wallet/', strip_path: '/node/tron', upstream: 'tron-node:8090' },
     ];
+  }
+
+  /** The panel's path on the public server: /<mask>/ with a mask, else /. */
+  panelPath(): string {
+    return this.cfg.panelMask ? `/${this.cfg.panelMask}/` : '/';
   }
 
   /** The system routes as read-only Route rows for the UI (`strip_prefix` strips what `note` says). */
   systemRoutes(): Route[] {
+    const node = 'X-Node-Token: NODE_TOKEN env + panel tokens named node-* (strips /node/tron)';
     const notes: Record<string, string> = {
-      'sys:hooks-sol': 'Helius webhooks → /sol/helius[/n] (strips /hooks; the indexer checks its secret)',
-      'sys:hooks-ton': 'TonAPI webhooks → /ton/tonapi/<secret> (strips /hooks)',
-      'sys:tron-node-walletsolidity': 'X-Node-Token: NODE_TOKEN env + panel tokens named node-* (strips /tron-node)',
-      'sys:tron-node-wallet': 'X-Node-Token: NODE_TOKEN env + panel tokens named node-* (strips /tron-node)',
+      'sys:hooks-solana': 'Helius webhooks: /hooks/solana/helius[/n] → /sol/helius[/n] (the indexer checks its secret)',
+      'sys:hooks-ton': 'TonAPI webhooks: /hooks/ton/tonapi/<secret> → /ton/tonapi/<secret>',
+      'sys:node-tron-walletsolidity': node,
+      'sys:node-tron-wallet': node,
     };
     const rows: Route[] = this.systemEdgeRoutes().map((r) => ({
       id: r.id,
@@ -320,18 +326,21 @@ export class EdgeService {
       note: notes[r.id] ?? `project or admin token checked by the indexer (strips ${r.strip_path})`,
       updated_at: '',
     }));
+    const mask = this.cfg.panelMask;
     rows.push({
       id: 'sys:panel',
       host: '',
-      path_prefix: '/',
-      strip_prefix: false,
+      path_prefix: this.panelPath(),
+      strip_prefix: !!mask,
       upstream: this.cfg.panelUpstream,
       auth: 'none',
       auth_header: 'X-Hub-Token',
       token_ids: [],
       allow_ips: [],
       enabled: true,
-      note: 'public server only, last: the panel UI and /api',
+      note: mask
+        ? `public server only: the panel UI and /api (strips /${mask}; /${mask} → 308). Anything that matches no route answers ${this.cfg.maskDecoy === 404 ? '404 "404 page not found"' : '503 "no available server"'}, like an empty proxy`
+        : 'public server only, last: the panel UI and /api',
       updated_at: '',
     });
     return rows;
@@ -345,6 +354,8 @@ export class EdgeService {
       trustedProxies: this.cfg.trustedProxies,
       system: this.systemEdgeRoutes(),
       panelUpstream: this.cfg.panelUpstream,
+      panelMask: this.cfg.panelMask,
+      decoy: this.cfg.maskDecoy,
     });
   }
 
@@ -365,14 +376,20 @@ export class EdgeService {
     for (const r of on) {
       const rp = r.path_prefix.toLowerCase();
       if (r.host) {
-        if (rp === '/') out.push(`route ${r.id} (${r.host}/) takes every system route (/v1/…, /hooks/…, /tron-node/…) away on ${r.host}`);
+        if (rp === '/') out.push(`route ${r.id} (${r.host}/) takes every system route (/v1/…, /hooks/…, /node/…) away on ${r.host}`);
         else
           for (const s of sys)
             if (s.path_prefix.startsWith(rp) || rp.startsWith(s.path_prefix))
               out.push(`route ${r.id} (${r.host}${r.path_prefix}) takes ${r.host}${s.path_prefix}… away from the system route ${s.id}`);
-        if (rp === '/' && this.cfg.publicHost && r.host === this.cfg.publicHost) out.push(`route ${r.id} (${r.host}/) hides the panel on ${r.host}`);
+        const pp = this.panelPath().toLowerCase();
+        if (this.cfg.publicHost && r.host === this.cfg.publicHost && pp.startsWith(rp)) out.push(`route ${r.id} (${r.host}${r.path_prefix}) hides the panel on ${r.host}`);
       } else if (rp === '/') {
-        out.push(`route ${r.id} (any host, /) hides the panel on the public server`);
+        // with a mask the panel goes before the host-less routes; the "no route" answer is what goes away
+        out.push(
+          this.cfg.panelMask
+            ? `route ${r.id} (any host, /) answers every unmatched path on the public server instead of the decoy`
+            : `route ${r.id} (any host, /) hides the panel on the public server`,
+        );
       }
     }
     return out;

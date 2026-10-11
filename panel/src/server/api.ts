@@ -1,6 +1,6 @@
 // HTTP: the public app (UI + /api on HUB_PORT) and the internal app (/internal on HUB_INTERNAL_PORT).
 
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { Hono, type Context } from 'hono';
@@ -106,7 +106,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 
 function serveFile(file: string, cache: string): Response {
@@ -115,8 +115,21 @@ function serveFile(file: string, cache: string): Response {
   return new Response(stream, { headers: { 'Content-Type': MIME[ext] ?? 'application/octet-stream', 'Cache-Control': cache, ...SECURITY_HEADERS } });
 }
 
-/** Static files of the SPA with a fallback to index.html for client routes. */
-export function staticHandler(webDir: string) {
+const BASE_TAG_RE = /<base\b[^>]*>/i;
+
+/**
+ * index.html with the panel's base path as `<base href>` (`/<mask>/` under the admin mask, else `/`).
+ * The build references its assets relatively (vite `base: './'`) and the web app derives its router
+ * and API base from this tag, so one build works under any mask.
+ */
+export function withBase(html: string, basePath: string): string {
+  const tag = `<base href="${basePath.replace(/[^A-Za-z0-9_\-/]/g, '')}" />`;
+  if (BASE_TAG_RE.test(html)) return html.replace(BASE_TAG_RE, tag);
+  return html.replace(/<head(\s[^>]*)?>/i, (m) => `${m}\n    ${tag}`);
+}
+
+/** Static files of the SPA with a fallback to index.html (base path written in) for client routes. */
+export function staticHandler(webDir: string, basePath = '/') {
   const root = path.resolve(webDir);
   const isFile = (p: string) => {
     try {
@@ -124,6 +137,16 @@ export function staticHandler(webDir: string) {
     } catch {
       return false;
     }
+  };
+  const index = path.join(root, 'index.html');
+  const serveIndex = (c: Context): Response => {
+    let html: string;
+    try {
+      html = readFileSync(index, 'utf8');
+    } catch {
+      return c.text('web UI not built (panel/web/dist missing)', 503);
+    }
+    return new Response(withBase(html, basePath), { headers: { 'Content-Type': MIME['.html']!, 'Cache-Control': 'no-cache', ...SECURITY_HEADERS } });
   };
   return (c: Context): Response => {
     let rel: string;
@@ -134,24 +157,25 @@ export function staticHandler(webDir: string) {
     }
     const file = path.resolve(root, '.' + rel);
     if (file !== root && !file.startsWith(root + path.sep)) return c.text('not found', 404);
+    if (file === index) return serveIndex(c);
     if (rel !== '/' && isFile(file)) {
       const immutable = rel.startsWith('/assets/');
       return serveFile(file, immutable ? 'public, max-age=31536000, immutable' : 'no-cache');
     }
     if (path.extname(rel)) return c.text('not found', 404); // a missing asset, not a client route
-    const index = path.join(root, 'index.html');
-    if (!isFile(index)) return c.text('web UI not built (panel/web/dist missing)', 503);
-    return serveFile(index, 'no-cache');
+    return serveIndex(c);
   };
 }
 
 export function createApp(d: Deps): Hono<Env> {
   const app = new Hono<Env>();
   const limits = d.limits ?? defaultLoginLimits();
-  const cookieName = sessionCookieName(d.cfg.insecureCookie);
+  // under the admin mask the browser sees the panel at /<mask>/ (the edge strips the prefix)
+  const basePath = d.cfg.panelMask ? `/${d.cfg.panelMask}/` : '/';
+  const cookieName = sessionCookieName(d.cfg.insecureCookie, basePath !== '/');
   const trusted = cidrSet(d.cfg.trustedProxies);
   const cookieOpts = {
-    path: '/',
+    path: basePath,
     httpOnly: true,
     secure: !d.cfg.insecureCookie,
     sameSite: 'Strict' as const,
@@ -637,7 +661,7 @@ export function createApp(d: Deps): Hono<Env> {
   api.all('*', (c) => c.json({ error: 'not_found', message: 'no such endpoint' }, 404));
 
   app.route('/api', api);
-  app.get('*', staticHandler(d.cfg.webDir));
+  app.get('*', staticHandler(d.cfg.webDir, basePath));
   app.all('*', (c) => c.text('method not allowed', 405));
   return app;
 }

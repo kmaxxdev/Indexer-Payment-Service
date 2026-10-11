@@ -31,7 +31,8 @@ test('server skeleton: admin socket, public :8080 + private :8081, trusted proxi
     assert.ok(srv.trusted_proxies.ranges.includes('172.16.0.0/12'));
     const r = srv.routes;
     assert.equal(r.length, 2);
-    assert.deepEqual(r[0].match, [{ path: ['/healthz'] }]);
+    // the public /healthz answers only the edge's own HEALTHCHECK (loopback, the immediate peer)
+    assert.deepEqual(r[0].match, name === 'public' ? [{ path: ['/healthz'], remote_ip: { ranges: ['127.0.0.0/8', '::1/128'] } }] : [{ path: ['/healthz'] }]);
     assert.equal(r[0].handle[0].status_code, 200);
     assert.equal(r[1].match, undefined);
     assert.equal(r[1].handle[0].status_code, 404);

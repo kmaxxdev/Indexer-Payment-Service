@@ -185,14 +185,30 @@ export async function reconcileAcl(acl: AclAdmin, projects: { slug: string; enab
 // ── hub dragonfly import ──
 export type ImportResult = { scanned: number; copied: string[]; skipped: string[]; failed: { key: string; error: string }[] };
 
+/** `<from>=<to>` → a key prefix mapping; both sides non-empty, no whitespace. */
+export function parseRename(v: string): { from: string; to: string } {
+  const i = v.indexOf('=');
+  const from = i > 0 ? v.slice(0, i) : '';
+  const to = i > 0 ? v.slice(i + 1) : '';
+  if (!from || !to || /\s/.test(v)) throw new Error(`--rename ${v}: expected <from-prefix>=<to-prefix>, e.g. 'solana:seen:=solana:seen:zenith:'`);
+  return { from, to };
+}
+
+/** The target name of `key`: the first rename whose prefix it starts with, else itself. */
+export function renamedKey(key: string, renames: { from: string; to: string }[]): string {
+  const r = renames.find((x) => key.startsWith(x.from));
+  return r ? r.to + key.slice(r.from.length) : key;
+}
+
 /**
  * Copy keys from `fromUrl` to `toUrl` with SCAN + DUMP + RESTORE. Existing keys in the target are
- * skipped and reported unless `replace`. TTLs are kept. `dryRun` only reports.
+ * skipped and reported unless `replace`. TTLs are kept. `dryRun` only reports. `rename` restores a key
+ * that starts with `from` under `to` + the rest of its name (the reports show `old → new`).
  */
 export async function importKeys(
   fromUrl: string,
   toUrl: string,
-  opts: { match: string[]; dryRun: boolean; replace: boolean; log?: (s: string) => void },
+  opts: { match: string[]; dryRun: boolean; replace: boolean; rename?: { from: string; to: string }[]; log?: (s: string) => void },
 ): Promise<ImportResult> {
   const src = redisClient(fromUrl, null, 'source', { commandTimeoutMs: 60_000 });
   const dst = redisClient(toUrl, null, 'target', { commandTimeoutMs: 60_000 });
@@ -210,24 +226,26 @@ export async function importKeys(
           if (seen.has(key)) continue;
           seen.add(key);
           res.scanned++;
+          const target = renamedKey(key, opts.rename ?? []);
+          const shown = target === key ? key : `${key} → ${target}`;
           try {
-            const exists = Number(await dst.exists(key)) > 0;
+            const exists = Number(await dst.exists(target)) > 0;
             if (exists && !opts.replace) {
-              res.skipped.push(key);
+              res.skipped.push(shown);
               continue;
             }
             if (opts.dryRun) {
-              res.copied.push(key);
+              res.copied.push(shown);
               continue;
             }
             const ttl = Number(await src.pttl(key));
             if (ttl === -2) continue; // gone meanwhile
             const dump = await src.dumpBuffer(key);
             if (!dump) continue;
-            await dst.call('RESTORE', key, String(ttl > 0 ? ttl : 0), dump, ...(opts.replace ? ['REPLACE'] : []));
-            res.copied.push(key);
+            await dst.call('RESTORE', target, String(ttl > 0 ? ttl : 0), dump, ...(opts.replace ? ['REPLACE'] : []));
+            res.copied.push(shown);
           } catch (e) {
-            res.failed.push({ key, error: scrub((e as Error).message, fromUrl, toUrl) });
+            res.failed.push({ key: shown, error: scrub((e as Error).message, fromUrl, toUrl) });
           }
           if (opts.log && res.scanned % 1000 === 0) opts.log(`… ${res.scanned} keys scanned`);
         }

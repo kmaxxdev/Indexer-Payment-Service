@@ -7,9 +7,13 @@ import { now, type DB } from './db.ts';
 import type { User } from '../shared/types.ts';
 
 export const SESSION_COOKIE = 'hub_session';
-/** `__Host-hub_session` (Secure, Path=/, no Domain); plain `hub_session` only for HUB_INSECURE_COOKIE=1. */
-export function sessionCookieName(insecure: boolean): string {
-  return insecure ? SESSION_COOKIE : `__Host-${SESSION_COOKIE}`;
+/**
+ * `__Host-hub_session` (Secure, Path=/, no Domain); under the admin mask `__Secure-hub_session` (Secure,
+ * Path=/<mask>/: `__Host-` requires Path=/, and the session must not travel to /v1/, /hooks/, /node/ and
+ * the user routes on the same domain); plain `hub_session` only for HUB_INSECURE_COOKIE=1.
+ */
+export function sessionCookieName(insecure: boolean, scoped = false): string {
+  return insecure ? SESSION_COOKIE : scoped ? `__Secure-${SESSION_COOKIE}` : `__Host-${SESSION_COOKIE}`;
 }
 export const SESSION_TTL_MS = 24 * 3600_000;
 export const LOGIN_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;

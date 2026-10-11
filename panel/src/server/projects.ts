@@ -658,28 +658,40 @@ export class ProjectService {
 // ── connect snippets ──
 export function buildConnectInfo(
   p: Pick<ProjectDetail, 'slug' | 'name' | 'enabled' | 'chainsDetail' | 'pending'>,
-  cfg: Pick<Config, 'publicHost' | 'privateAddr' | 'publishPorts' | 'dragonflyPublishPort'>,
+  cfg: Pick<Config, 'publicHost' | 'privateAddr' | 'publishPorts' | 'dragonflyPublishPort' | 'edgePrivatePort'>,
 ): ConnectInfo {
   const on = p.chainsDetail.filter((c) => c.enabled);
+  const tron = on.some((c) => c.chain === 'tron');
   const head = (where: string) => [
     `# indexer-hub: ${p.name} (${p.slug}), ${where}`,
     '# <PROJECT_TOKEN> / <DRAGONFLY_PASSWORD> were shown once; rotate them on the project page for new ones',
     'INDEXER_ADMIN_TOKEN=<PROJECT_TOKEN>',
     `INDEXER_TENANT=${p.slug}`,
   ];
+  // the hub's TRON node through the edge (/node/tron/wallet/… and /node/tron/walletsolidity/…, X-Node-Token)
+  const node = (base: string) => (tron ? [`TRON_HTTP_ENDPOINTS=${base}/node/tron`, 'TRON_NODE_TOKEN=<NODE_TOKEN>'] : []);
   const priv = [
     ...head(`private network (${cfg.privateAddr})`),
     ...on.map((c) => `INDEXER_URL_${chainInfo(c.chain).net}=http://${cfg.privateAddr}:${cfg.publishPorts[c.chain]}`),
     ...on.map((c) => `DEPOSITS_STREAM_${chainInfo(c.chain).net}=${c.stream}`),
     `STREAM_DRAGONFLY_URL=redis://${p.slug}:<DRAGONFLY_PASSWORD>@${cfg.privateAddr}:${cfg.dragonflyPublishPort}`,
+    ...node(`http://${cfg.privateAddr}:${cfg.edgePrivatePort}`),
   ];
   const pub = cfg.publicHost
-    ? [...head(`public (https://${cfg.publicHost})`), ...on.map((c) => `INDEXER_URL_${chainInfo(c.chain).net}=https://${cfg.publicHost}/v1/${c.chain}`)]
+    ? [
+        ...head(`public (https://${cfg.publicHost})`),
+        ...on.map((c) => `INDEXER_URL_${chainInfo(c.chain).net}=https://${cfg.publicHost}/v1/${c.chain}`),
+        ...node(`https://${cfg.publicHost}`),
+      ]
     : null;
   const notes = [
     'The project token only opens POST /watch, POST /watch/bulk, GET /watch/count and DELETE /watch/:address of this project; INDEXER_TENANT is sent as ?name=.',
     `The Dragonfly user ${p.slug} may only read and ack *:deposits:${p.slug} streams (XGROUP, XREADGROUP, XACK, XDEL, XAUTOCLAIM, PING, HELLO/AUTH, INFO).`,
   ];
+  if (tron)
+    notes.push(
+      "TRON node: <NODE_TOKEN> is the hub's NODE_TOKEN or a panel token named node-* (Tokens page), sent as the X-Node-Token header; the edge serves /node/tron/wallet/… and /node/tron/walletsolidity/….",
+    );
   if (!on.length) notes.push('No chain is enabled yet: enable a chain (with its database URL) to get its lines.');
   if (!p.enabled) notes.push('The project is disabled: the indexers do not watch its addresses and its Dragonfly user is off.');
   if (p.pending.length) notes.push(`Changes wait for Apply (restart) on: ${p.pending.join(', ')}.`);

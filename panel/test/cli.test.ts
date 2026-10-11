@@ -9,6 +9,7 @@ import { loadConfig, PUBLISH_PORTS } from '../src/server/config.ts';
 import { sha256 } from '../src/server/crypto.ts';
 import { openDb } from '../src/server/db.ts';
 import { silentLogger } from '../src/server/log.ts';
+import { renamedKey } from '../src/server/dragonfly.ts';
 import { ProjectService } from '../src/server/projects.ts';
 import { FakeAcl } from './helpers.ts';
 
@@ -80,6 +81,32 @@ test('hub dragonfly import: --from-env, --match, --dry-run reach the copier; the
     assert.deepEqual(seen, { from: 'redis://:old@tron-dragonfly:6379', to: 'redis://default:p%40ss@dragonfly:6379', match: ['tron:*', 'hub:*'], dryRun: true, replace: false });
     assert.deepEqual(out, ['dry run: 3 key(s) scanned, 2 would be copied, 1 skipped (exist in the target), 0 failed', 'skipped c']);
     assert.equal(await run(['dragonfly', 'import'], (s) => out.push(s), { env: t.env }), 1);
+  } finally {
+    t.done();
+  }
+});
+
+test('hub dragonfly import --rename: parsed into prefix pairs, malformed values refused', async () => {
+  const t = tmpEnv({ OLD_DF: 'redis://:old@sol-dragonfly:6379', HUB_DRAGONFLY_PASSWORD: 'pw' });
+  let seen: unknown = null;
+  try {
+    const argv = ['dragonfly', 'import', '--from-env', 'OLD_DF', '--match', 'solana:*', '--rename', 'solana:seen:=solana:seen:zenith:'];
+    const code = await run(argv, () => {}, {
+      env: t.env,
+      importKeys: async (_from, _to, opts) => {
+        seen = opts.rename;
+        return { scanned: 0, copied: [], skipped: [], failed: [] };
+      },
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(seen, [{ from: 'solana:seen:', to: 'solana:seen:zenith:' }]);
+    for (const bad of ['solana:seen:', '=x', 'x=', 'a b=c']) {
+      const out: string[] = [];
+      assert.equal(await run(['dragonfly', 'import', '--from-env', 'OLD_DF', '--rename', bad], (s) => out.push(s), { env: t.env }), 1);
+      assert.match(out.join('\n'), /--rename/);
+    }
+    assert.equal(renamedKey('solana:seen:sig:4000', [{ from: 'solana:seen:', to: 'solana:seen:zenith:' }]), 'solana:seen:zenith:sig:4000');
+    assert.equal(renamedKey('solana:recent', [{ from: 'solana:seen:', to: 'solana:seen:zenith:' }]), 'solana:recent');
   } finally {
     t.done();
   }

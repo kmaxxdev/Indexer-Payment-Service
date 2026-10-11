@@ -2,6 +2,7 @@
 import { render } from 'solid-js/web';
 import { Route, Router } from '@solidjs/router';
 import './styles.css';
+import { ROUTER_BASE } from './base';
 import { lang } from './i18n';
 import { applyTheme } from './theme';
 import { App, Shell } from './Layout';
@@ -21,7 +22,7 @@ document.documentElement.lang = lang();
 
 render(
   () => (
-    <Router root={App}>
+    <Router root={App} base={ROUTER_BASE}>
       <Route path="/login" component={Login} />
       <Route path="/" component={Shell}>
         <Route path="/" component={Overview} />

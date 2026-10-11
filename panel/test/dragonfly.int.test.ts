@@ -220,6 +220,13 @@ test('dragonfly import: SCAN + DUMP + RESTORE, TTL kept, existing keys skipped u
     const rep = await importKeys(src, dst, { match: ['tron:cursor'], dryRun: false, replace: true });
     assert.deepEqual(rep.copied, ['tron:cursor']);
     assert.equal(await b.hget('tron:cursor', 'block'), '100');
+    // --rename: restored under the new name, TTL kept, reported as old → new
+    await a.set('solana:seen:sig:4000', '1', 'PX', 600_000);
+    await a.set('solana:recent', 'r');
+    const ren = await importKeys(src, dst, { match: ['solana:*'], dryRun: false, replace: false, rename: [{ from: 'solana:seen:', to: 'solana:seen:zenith:' }] });
+    assert.deepEqual(ren.copied.sort(), ['solana:recent', 'solana:seen:sig:4000 → solana:seen:zenith:sig:4000']);
+    assert.equal(await b.exists('solana:seen:sig:4000'), 0);
+    assert.ok((await b.pttl('solana:seen:zenith:sig:4000')) > 500_000);
   } finally {
     a.disconnect();
     b.disconnect();

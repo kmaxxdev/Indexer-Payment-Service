@@ -152,9 +152,10 @@ export type ChainTest = {
 };
 
 export type ConnectInfo = {
-  // .env text for the project's payments service; secrets as placeholders <PROJECT_TOKEN>, <DRAGONFLY_PASSWORD>
-  private: string; // 10.0.5.1 (same server)
-  public: string | null; // https://hub.<domain> (null when HUB_PUBLIC_HOST is unset); no Dragonfly line
+  // .env text for the project's payments service; secrets as placeholders <PROJECT_TOKEN>, <DRAGONFLY_PASSWORD>,
+  // <NODE_TOKEN>. With TRON enabled, TRON_HTTP_ENDPOINTS points at the hub's node through the edge (/node/tron).
+  private: string; // 10.0.5.1 (same server): indexers on their published ports, Dragonfly, the node on the edge's private port
+  public: string | null; // https://hub.<domain>/v1/<chain>, /node/tron (null when HUB_PUBLIC_HOST is unset); no Dragonfly line
   notes: string[];
 };
 

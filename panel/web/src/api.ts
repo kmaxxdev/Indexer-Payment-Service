@@ -1,6 +1,7 @@
 // Typed client for the panel HTTP API (docs/PLAN.md, "Panel HTTP API").
 // Every response goes through a normaliser so the UI survives missing or null fields.
 
+import { apiUrl } from './base';
 import { CHAIN_META, CHAINS, type ChainId, defaultServiceSql, defaultSql, defaultStream, defaultWalletsSql, isChain } from './chains';
 
 export type { ChainId };
@@ -128,7 +129,7 @@ async function request<T = unknown>(method: string, path: string, body?: unknown
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
   try {
-    res = await fetch(`/api${path}`, {
+    res = await fetch(apiUrl(path), {
       method,
       headers,
       credentials: 'same-origin',
