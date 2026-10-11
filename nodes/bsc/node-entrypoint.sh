@@ -19,7 +19,7 @@ if [ ! -s "$CONF_DIR/config.toml" ] || [ ! -s "$CONF_DIR/genesis.json" ]; then
   tmp="$CONF_DIR/.dl"
   rm -rf "$tmp"; mkdir -p "$tmp"
   wget -q -O "$tmp/mainnet.zip" "$CONFIG_URL"
-  (cd "$tmp" && unzip -o -q mainnet.zip)
+  (cd "$tmp" && busybox unzip -o -q mainnet.zip)  # the image has no unzip binary, only the applet
   src=$(dirname "$(find "$tmp" -name config.toml | head -1)")
   [ -s "$src/config.toml" ] && [ -s "$src/genesis.json" ] || { log "config.toml/genesis.json not in the archive"; exit 1; }
   awk '/^\[/{skip=($0=="[Node.LogConfig]")} !skip' "$src/config.toml" >"$CONF_DIR/config.toml.part"
