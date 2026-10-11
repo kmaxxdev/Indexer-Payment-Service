@@ -9,7 +9,7 @@ import { confirmAction, ErrorState, Panel, PageTitle, SectionTitle, Spinner, Swi
 import { ComponentPill } from './Chains';
 import TronNodePage from './TronNode';
 
-// Nodes (/nodes): own full nodes. tron-node, eth-node and bsc-node are listed even when the server
+// Nodes (/nodes): our own nodes (TRON Lite FullNode, Erigon, BSC fast node). tron-node, eth-node and bsc-node are listed even when the server
 // does not know them yet (shown as "not installed"); any other node component shows up too.
 
 type Known = { id: string; name: Key; note: Key; page: string | null };
