@@ -145,8 +145,8 @@ the URL; the webhooks get new URLs, so the old ones are deleted at Helius and to
    `tron-lite-node` resource. A 10 s stop can corrupt the database.
 4. **Hub env:** `P2P_PORT=20018` (the existing `config.conf` listens there). Redeploy.
 5. **Switch on in the panel:** tron-node (log: "snapshot already present", then java-tron syncs from where it
-   stopped; java-tron goes 4.8.2.1 → 4.8.2.3, same database), then tron, sol, ton, ethereum, bsc indexers.
-   SOL and TON register their webhooks on the new URLs at start.
+   stopped; java-tron goes 4.8.2.1 → 4.8.2.3, same database), then all nine indexers (polaris is a tenant of
+   each). SOL and TON create their webhooks on the new URLs at start, with the imported address assignment.
 6. **Point the projects at the hub** (redeploy each). `DRAGONFLY_URL` stays on the project's own Dragonfly.
    - polaris payments: `STREAM_DRAGONFLY_URL=redis://polaris:<pw>@10.0.5.1:21640`,
      `INDEXER_URL=http://10.0.5.1:21000/v1/tron`, `INDEXER_ADMIN_TOKEN=<project token>`.
