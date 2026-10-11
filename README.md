@@ -117,8 +117,7 @@ the URL; the webhooks get new URLs, so the old ones are deleted at Helius and to
    zenith is tenant 1. DB URLs as in the old tron-indexer's env:
    ```
    POLARIS_DB='postgres://…/polaris_db' hub project import polaris --chain tron:0 --chain solana:0 --chain ton:0 \
-     --chain ethereum:0 --chain bsc:0 --chain polygon:0 --chain base:0 --chain arbitrum:0 --chain optimism:0 \
-     --db-url-env POLARIS_DB
+     --chain ethereum:0 --chain bsc:0 --db-url-env POLARIS_DB
    ZENITH_DB='postgres://…/zenith_db' hub project import zenith --chain tron:1 --chain solana:1 --chain ton:1 \
      --chain ethereum:1 --chain bsc:1 --db-url-env ZENITH_DB
    ```
@@ -145,8 +144,8 @@ the URL; the webhooks get new URLs, so the old ones are deleted at Helius and to
    `tron-lite-node` resource. A 10 s stop can corrupt the database.
 4. **Hub env:** `P2P_PORT=20018` (the existing `config.conf` listens there). Redeploy.
 5. **Switch on in the panel:** tron-node (log: "snapshot already present", then java-tron syncs from where it
-   stopped; java-tron goes 4.8.2.1 → 4.8.2.3, same database), then all nine indexers (polaris is a tenant of
-   each). SOL and TON create their webhooks on the new URLs at start, with the imported address assignment.
+   stopped; java-tron goes 4.8.2.1 → 4.8.2.3, same database), then the tron, sol, ton, ethereum and bsc
+   indexers. Polygon, Base, Arbitrum and Optimism stay off until a project needs them. SOL and TON create their webhooks on the new URLs at start, with the imported address assignment.
 6. **Point the projects at the hub** (redeploy each). `DRAGONFLY_URL` stays on the project's own Dragonfly.
    - polaris payments: `STREAM_DRAGONFLY_URL=redis://polaris:<pw>@10.0.5.1:21640`,
      `INDEXER_URL=http://10.0.5.1:21000/v1/tron`, `INDEXER_ADMIN_TOKEN=<project token>`.
