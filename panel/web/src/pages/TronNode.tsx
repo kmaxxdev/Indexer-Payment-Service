@@ -42,6 +42,10 @@ export default function TronNodePage() {
         </button>
       </div>
 
+      <Show when={comp.data() && !comp.data()!.enabled}>
+        <div class="card mb-3 p-3 text-sm">{t('tn_off_note')}</div>
+      </Show>
+
       <Show when={poll.error()}>
         <div class="mb-3">
           <ErrorNote>{t('load_failed', { msg: poll.error() ?? '' })}</ErrorNote>

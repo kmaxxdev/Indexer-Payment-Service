@@ -2,7 +2,7 @@ import { useNavigate, useSearchParams } from '@solidjs/router';
 import { createSignal, Show } from 'solid-js';
 import { api, ApiError } from '../api';
 import { t } from '../i18n';
-import { LangSwitch, setMe, ThemeToggle } from '../Layout';
+import { setMe, ThemeToggle } from '../Layout';
 import { errMsg, ErrorNote, Spinner } from '../ui';
 
 export default function Login() {
@@ -45,10 +45,7 @@ export default function Login() {
           <span class="inline-block size-2.5 rounded-sm bg-emerald-500" />
           {t('app_name')}
         </div>
-        <div class="flex items-center gap-1.5">
-          <LangSwitch />
-          <ThemeToggle />
-        </div>
+        <ThemeToggle />
       </div>
       <form class="card w-full max-w-sm space-y-3 p-5" onSubmit={submit}>
         <h1 class="text-base font-semibold">{t('login_title')}</h1>
@@ -70,11 +67,6 @@ export default function Login() {
           {t('login_submit')}
         </button>
       </form>
-      <div class="muted mt-4 w-full max-w-sm space-y-1.5 text-xs leading-relaxed">
-        <p>{t('login_note')}</p>
-        <code class="block overflow-x-auto rounded bg-zinc-200 px-2 py-1 whitespace-nowrap text-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">docker exec -it &lt;panel&gt; hub user add &lt;login&gt;</code>
-        <p>{t('login_note2')}</p>
-      </div>
     </div>
   );
 }

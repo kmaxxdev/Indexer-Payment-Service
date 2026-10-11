@@ -53,8 +53,6 @@ const en = {
   login_submit: 'Sign in',
   login_failed: 'Wrong login or password.',
   login_rate: 'Too many attempts. Try again later.',
-  login_note: 'Accounts are created with the hub CLI on the server:',
-  login_note2: 'There is no sign-up and no password reset in the web UI.',
 
   // states
   st_running: 'running',
@@ -149,6 +147,7 @@ const en = {
   logs_empty: 'No log lines.',
 
   // tron node
+  tn_off_note: 'The node is switched off: java-tron is not running, its container only waits. Disk and database figures below are read from the data folder as it is.',
   tn_title: 'TRON node',
   tn_checked: 'releases checked {x}',
   tn_db: 'Database',
@@ -480,8 +479,6 @@ const ru: Dict = {
   login_submit: 'Войти',
   login_failed: 'Неверный логин или пароль.',
   login_rate: 'Слишком много попыток. Попробуйте позже.',
-  login_note: 'Учётные записи создаются CLI-утилитой hub на сервере:',
-  login_note2: 'Регистрации и сброса пароля в веб-интерфейсе нет.',
 
   st_running: 'работает',
   st_starting: 'запускается',
@@ -571,6 +568,7 @@ const ru: Dict = {
   logs_lines: 'строк: {n}',
   logs_empty: 'Логов нет.',
 
+  tn_off_note: 'Нода выключена: java-tron не запущен, контейнер только ждёт. Размер базы и диска ниже читаются из папки данных как есть.',
   tn_title: 'Нода TRON',
   tn_checked: 'релизы проверены {x}',
   tn_db: 'База данных',
@@ -847,8 +845,8 @@ function initialLang(): Lang {
   } catch {
     /* storage blocked */
   }
-  const nav = typeof navigator !== 'undefined' ? navigator.language || '' : '';
-  return nav.toLowerCase().startsWith('ru') ? 'ru' : 'en';
+  // English until the language is chosen inside the panel (the login page has no switch)
+  return 'en';
 }
 
 const [lang, setLangSignal] = createSignal<Lang>(initialLang());

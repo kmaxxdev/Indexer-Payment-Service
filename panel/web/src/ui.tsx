@@ -113,6 +113,9 @@ export function componentState(c: ComponentSummary): { tone: Tone; label: Key } 
   const ct = c.container;
   if (!ct) return { tone: 'grey', label: c.enabled ? 'st_no_container' : 'st_disabled' };
   const st = ct.state.toLowerCase();
+  // switched off: the wrapper keeps the container up but waits before the program starts, so its
+  // healthcheck reads "starting" (or unhealthy) although nothing runs
+  if (!c.enabled && st !== 'restarting' && st !== 'dead') return { tone: 'grey', label: 'st_disabled' };
   const h = (ct.health ?? '').toLowerCase();
   if (st === 'running') {
     if (h === 'unhealthy') return { tone: 'red', label: 'st_unhealthy' };
