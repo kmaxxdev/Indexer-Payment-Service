@@ -173,21 +173,41 @@ const EVM_ENV = (chain: EvmChain): EnvDoc => ({
   ...TENANT_ENV,
 });
 
-const evmModes = (chain: EvmChain): ModeDef[] => [
-  {
-    id: 'quicknode',
-    label: 'QuickNode + public fallback',
-    fields: [{ name: 'url', label: 'QuickNode URL', secret: true, required: true, placeholder: 'https://….quiknode.pro/<key>/' }],
-    env: { EVM_RPC_URLS: '{url},{public}' },
-  },
-  {
-    id: 'own',
-    label: 'Own node',
-    fields: [{ name: 'url', label: 'RPC URL', secret: false, required: true, placeholder: 'http://host:8545' }],
-    env: { EVM_RPC_URLS: '{url}' },
-  },
-  { id: 'public', label: `Public nodes (${PUBLIC_RPC[chain].map((u) => new URL(u).host).join(', ')})`, fields: [], env: { EVM_RPC_URLS: '{public}' } },
-];
+/** The hub's own optional EVM nodes (compose eth-node / bsc-node, off by default) and their RPC. */
+export const OWN_EVM_NODES: Partial<Record<EvmChain, { component: string; rpc: string }>> = {
+  ethereum: { component: 'eth-node', rpc: 'http://eth-node:8545' },
+  bsc: { component: 'bsc-node', rpc: 'http://bsc-node:8545' },
+};
+
+// Mode ids are stored in the panel DB: never rename them. 'own' predates the hub's own nodes and means
+// "any RPC URL list you give"; the hub's own node is 'hub-node'.
+const evmModes = (chain: EvmChain): ModeDef[] => {
+  const node = OWN_EVM_NODES[chain];
+  return [
+    {
+      id: 'public',
+      label: `Public RPC (${PUBLIC_RPC[chain].map((u) => new URL(u).host).join(', ')})`,
+      default: true,
+      fields: [],
+      env: { EVM_RPC_URLS: '{public}' },
+    },
+    {
+      id: 'quicknode',
+      label: 'QuickNode (+ public fallback)',
+      fields: [{ name: 'url', label: 'QuickNode HTTP URL (with the key)', secret: true, required: true, placeholder: 'https://….quiknode.pro/<key>/' }],
+      env: { EVM_RPC_URLS: '{url},{public}' },
+    },
+    {
+      id: 'own',
+      label: 'Custom RPC URL(s)',
+      fields: [{ name: 'url', label: 'RPC URLs (comma list, first preferred)', secret: true, required: true, placeholder: 'https://rpc.example.com/<key>,http://host:8545' }],
+      env: { EVM_RPC_URLS: '{url}' },
+    },
+    ...(node
+      ? [{ id: 'hub-node', label: `Own node (${node.component}, start it on the Nodes page)`, fields: [], env: { EVM_RPC_URLS: node.rpc } } satisfies ModeDef]
+      : []),
+  ];
+};
 
 const evmIndexer = (chain: EvmChain, label: string): ComponentDef => {
   const { component, port } = chainInfo(chain);
@@ -236,6 +256,60 @@ export const COMPONENTS: ComponentDef[] = [
       PRUNE_SYNC_TIMEOUT_S: 'Seconds the pruned database has to follow the chain before a rollback.',
     },
     ports: [8090, 8091],
+  },
+  {
+    id: 'eth-node',
+    label: 'Ethereum node (Erigon 3 + Caplin)',
+    kind: 'node',
+    service: 'eth-node',
+    url: 'http://eth-node:8545',
+    statusKind: null,
+    defaultEnabled: false,
+    dataPaths: ['/data'],
+    stopTimeoutS: 300,
+    wrapped: true,
+    modes: [],
+    env: {
+      ...WRAPPER_ENV,
+      ETH_NODE_CHAIN: 'Erigon --chain (default mainnet).',
+      ETH_NODE_PRUNE_MODE: 'Erigon --prune.mode: full (default, recent state + all blocks) | minimal | archive. Set before the first sync.',
+      ETH_NODE_P2P_PORT: 'Execution P2P port, tcp+udp (must match the host port mapping; default 30303).',
+      ETH_NODE_TORRENT_PORT: 'Snapshot torrent port, tcp+udp (default 42069).',
+      ETH_NODE_CL_PORT: 'Caplin (consensus) discovery port, udp (default 4000).',
+      ETH_NODE_CL_TCP_PORT: 'Caplin (consensus) P2P port, tcp (default 4001).',
+      ETH_NODE_MAX_PEERS: 'Max execution peers (default 100).',
+      ETH_NODE_HTTP_API: 'JSON-RPC namespaces on :8545 (default eth,net,web3,erigon).',
+      ETH_NODE_TORRENT_DOWNLOAD_RATE: 'Snapshot download cap, e.g. 512mb (empty = Erigon default).',
+      ETH_NODE_LOG_LEVEL: 'Console log level (default info).',
+      ETH_NODE_EXTRA_ARGS: 'Extra Erigon flags, space separated.',
+    },
+    ports: [],
+  },
+  {
+    id: 'bsc-node',
+    label: 'BNB Chain node (bsc geth, fast node)',
+    kind: 'node',
+    service: 'bsc-node',
+    url: 'http://bsc-node:8545',
+    statusKind: null,
+    defaultEnabled: false,
+    dataPaths: ['/data/node'],
+    stopTimeoutS: 300,
+    wrapped: true,
+    modes: [],
+    env: {
+      ...WRAPPER_ENV,
+      BSC_CONFIG_URL: 'mainnet.zip (config.toml + genesis.json) fetched on the first start (default: the image release).',
+      BSC_NODE_P2P_PORT: 'P2P port, tcp+udp (must match the host port mapping; default 30311).',
+      BSC_NODE_TRIES_VERIFY_MODE: 'none (default, fast node: no trie verification) | local | full | insecure.',
+      BSC_NODE_TX_HISTORY: 'Recent blocks with a tx-hash index (0 = the whole chain, bigger; default 360000).',
+      BSC_NODE_CACHE_MB: 'geth --cache, MB (default 8000).',
+      BSC_NODE_MAX_PEERS: 'Max peers (default 200).',
+      BSC_NODE_HTTP_API: 'JSON-RPC namespaces on :8545 (default eth,net,web3,parlia).',
+      BSC_NODE_VERBOSITY: 'geth log verbosity 0-5 (default 3).',
+      BSC_NODE_EXTRA_ARGS: 'Extra geth flags, space separated.',
+    },
+    ports: [],
   },
   {
     id: 'tron-indexer',
@@ -313,6 +387,7 @@ export const COMPONENTS: ComponentDef[] = [
       {
         id: 'tonapi',
         label: 'TonAPI',
+        default: true,
         fields: [
           { name: 'api_key', label: 'TonAPI key', secret: true, required: true },
           { name: 'base', label: 'Base URL', secret: false, required: false, placeholder: 'https://tonapi.io' },
@@ -353,6 +428,7 @@ export const COMPONENTS: ComponentDef[] = [
       {
         id: 'helius',
         label: 'Helius',
+        default: true,
         fields: [
           { name: 'api_key', label: 'Helius API key', secret: true, required: true },
           { name: 'rpc_url', label: 'RPC URL', secret: false, required: false, placeholder: 'https://mainnet.helius-rpc.com/' },

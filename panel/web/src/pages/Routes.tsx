@@ -111,7 +111,7 @@ export default function RoutesPage() {
         </ActionButton>
       </PageHeader>
 
-      <div class="card mb-3 flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
+      <div class="card mb-3 flex flex-wrap items-center gap-2 px-3 py-2 text-[12.5px]">
         <span class="muted">{t('rt_last_apply')}:</span>
         <Show when={apply()} fallback={<span class="muted">{t('rt_never_applied')}</span>}>
           {(a) => (
@@ -177,7 +177,7 @@ export default function RoutesPage() {
                           </span>
                         </Show>
                       </td>
-                      <td class="mono text-xs">
+                      <td class="mono text-[12.5px]">
                         <Show when={r.allow_ips.length > 0} fallback={<span class="muted">{t('rt_any')}</span>}>
                           {r.allow_ips.join(', ')}
                         </Show>
@@ -316,7 +316,7 @@ function RouteForm(props: { id: string | null; initial: RouteInput; tokens: Toke
         <input class="input mono" placeholder="/" spellcheck={false} value={d().path_prefix} onInput={(e) => set('path_prefix', e.currentTarget.value)} />
       </Field>
       <label class="flex items-center gap-2 text-[13px]">
-        <input type="checkbox" class="accent-emerald-600" checked={d().strip_prefix} onChange={(e) => set('strip_prefix', e.currentTarget.checked)} />
+        <input type="checkbox" class="accent-accent" checked={d().strip_prefix} onChange={(e) => set('strip_prefix', e.currentTarget.checked)} />
         {t('rt_strip')}
       </label>
       <Field label={t('rt_upstream')}>
@@ -340,7 +340,7 @@ function RouteForm(props: { id: string | null; initial: RouteInput; tokens: Toke
           <For each={['none', 'token'] as const}>
             {(a) => (
               <label class="flex items-center gap-1.5">
-                <input type="radio" name="auth" class="accent-emerald-600" checked={d().auth === a} onChange={() => set('auth', a)} />
+                <input type="radio" name="auth" class="accent-accent" checked={d().auth === a} onChange={() => set('auth', a)} />
                 {a === 'none' ? t('rt_auth_none') : t('rt_auth_token')}
               </label>
             )}
@@ -353,16 +353,16 @@ function RouteForm(props: { id: string | null; initial: RouteInput; tokens: Toke
         </Field>
         <div>
           <span class="label">{t('rt_tokens')}</span>
-          <Show when={props.tokens.length > 0} fallback={<p class="muted text-xs">{t('rt_no_tokens')}</p>}>
+          <Show when={props.tokens.length > 0} fallback={<p class="muted text-[12.5px]">{t('rt_no_tokens')}</p>}>
             <div class="max-h-48 space-y-1 overflow-y-auto rounded-md border border-zinc-300 p-2 dark:border-zinc-700">
               <For each={props.tokens}>
                 {(tk) => (
                   <label class="flex items-center gap-2 text-[13px]">
-                    <input type="checkbox" class="accent-emerald-600" checked={d().token_ids.includes(tk.id)} onChange={(e) => toggleToken(tk.id, e.currentTarget.checked)} />
+                    <input type="checkbox" class="accent-accent" checked={d().token_ids.includes(tk.id)} onChange={(e) => toggleToken(tk.id, e.currentTarget.checked)} />
                     <span class="mono">{tk.name}</span>
                     <span class="badge badge-grey">{tk.source}</span>
                     <Show when={tk.last4}>
-                      <span class="muted mono text-xs">…{tk.last4}</span>
+                      <span class="muted mono text-[12.5px]">…{tk.last4}</span>
                     </Show>
                   </label>
                 )}
@@ -396,7 +396,7 @@ function SystemRoutes(props: { routes: Route[] }) {
       <h2 class="section-title">
         {t('rt_system')} <span class="font-normal normal-case">· {props.routes.length}</span>
       </h2>
-      <p class="muted mb-2 text-xs">{t('rt_system_sub')}</p>
+      <p class="muted mb-2 text-[12.5px]">{t('rt_system_sub')}</p>
       <div class="card overflow-x-auto">
         <table class="tbl">
           <thead>
@@ -427,7 +427,7 @@ function SystemRoutes(props: { routes: Route[] }) {
                       <span class="badge badge-violet">{r.auth_header}</span>
                     </Show>
                   </td>
-                  <td class="muted text-xs">{r.note}</td>
+                  <td class="muted text-[12.5px]">{r.note}</td>
                 </tr>
               )}
             </For>

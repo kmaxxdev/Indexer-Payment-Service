@@ -65,7 +65,7 @@ export default function TokensPage() {
                         </td>
                         <td class="whitespace-nowrap tabular-nums">{fmtTime(x.createdAt)}</td>
                         <td class="mono">{x.last4 ? `…${x.last4}` : t('na')}</td>
-                        <td class="mono text-xs">{x.usedBy.length ? x.usedBy.join(', ') : <span class="muted">{t('na')}</span>}</td>
+                        <td class="mono text-[12.5px]">{x.usedBy.length ? x.usedBy.join(', ') : <span class="muted">{t('na')}</span>}</td>
                         <td class="text-right">
                           <Show when={x.source === 'panel'}>
                             <button class="btn btn-ghost btn-sm" onClick={() => void del(x)}>
@@ -163,7 +163,7 @@ function CreateToken(props: { onClose: () => void; onCreated: () => void }) {
           <For each={['generate', 'paste'] as const}>
             {(h) => (
               <label class="flex items-center gap-1.5">
-                <input type="radio" name="how" class="accent-emerald-600" checked={how() === h} onChange={() => setHow(h)} />
+                <input type="radio" name="how" class="accent-accent" checked={how() === h} onChange={() => setHow(h)} />
                 {h === 'generate' ? t('tk_generate') : t('tk_paste')}
               </label>
             )}

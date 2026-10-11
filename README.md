@@ -14,6 +14,7 @@ deposit streams from the shared Dragonfly as its own ACL user.
 | component | what |
 |---|---|
 | `tron-node` | java-tron Lite FullNode on `/data/tron-node`, self-pruning (`nodes/tron`) |
+| `eth-node`, `bsc-node` | optional own EVM nodes, off by default: Erigon 3 + Caplin (`nodes/eth`), BSC fast node (`nodes/bsc`) |
 | `tron-indexer`, `sol-indexer`, `ton-indexer` | Rust deposit indexers; SOL and TON run on Helius / tonapi webhooks |
 | `ethereum-` `bsc-` `polygon-` `base-` `arbitrum-` `optimism-indexer` | one Rust EVM indexer image, one service per chain |
 | `dragonfly` | the ONE Dragonfly: cursors, seen markers and every project's deposit streams |
@@ -42,6 +43,34 @@ projects running on the same server (prefer it there: no TLS hop, no Traefik).
 **Admin mask.** With `HUB_PANEL_MASK` set, the panel answers only under that secret path. Everything on the
 public domain that is no route, `/` included, answers like an empty Traefik (503 `no available server`),
 so nobody learns that a panel exists. The API, webhook and node paths work as listed.
+
+## Nodes and providers
+
+Every indexer reads its chain through a **mode** (provider) picked in the panel on the component's page;
+switching it is Save & restart.
+
+| indexer | modes (id) |
+|---|---|
+| tron | own node `http://tron-node:8090` (`own`, default), TronGrid + key (`trongrid`), custom endpoints (`custom`) |
+| solana | Helius key + optional RPC URL (`helius`) |
+| ton | TonAPI key + base URL (`tonapi`) |
+| EVM (all six) | public RPC (`public`, default), QuickNode URL (`quicknode`, public as fallback), custom RPC URL list (`own`) |
+| ethereum, bsc | also own node `http://eth-node:8545` / `http://bsc-node:8545` (`hub-node`) |
+
+**Own ETH / BSC nodes.** `eth-node` (Erigon 3 with its built-in Caplin consensus client, `--prune.mode=full`)
+and `bsc-node` (bnb-chain geth as a fast node: `--tries-verify-mode none`) are in the stack but off
+(`ETH_NODE_DISABLED=1`, `BSC_NODE_DISABLED=1`). To use one: free the disk (Erigon full ≈ 1.2 TB+, BSC ≈ 1 TB+
+on NVMe, `ETH_NODE_DATA_DIR` / `BSC_NODE_DATA_DIR`), switch it on in the panel, wait for the sync, then set
+the indexer's mode to "Own node". JSON-RPC 8545 is only reachable inside the stack; only the P2P ports are
+published (eth: 30303 tcp/udp, 42069 tcp/udp torrents, 4000/udp + 4001/tcp Caplin; bsc: 30311 tcp/udp).
+`bsc-node` fetches the release's `mainnet.zip` config on its first start; syncing BSC from genesis takes
+weeks, so unpack a snapshot (github.com/bnb-chain/bsc-snapshots) into `<BSC_NODE_DATA_DIR>/node` first.
+Both stop with a 300 s grace period (their databases must close cleanly).
+
+**Health alerts.** The panel's Home page judges the whole pipeline (indexers, project readers, credits,
+disk and memory). With `HUB_TELEGRAM_BOT_TOKEN` and `HUB_TELEGRAM_CHAT_ID` set (both optional, empty =
+off) it also sends one Telegram message when a problem appears and one when it clears. The message links
+to the panel, so the admin mask path ends up in that chat.
 
 ## Projects
 

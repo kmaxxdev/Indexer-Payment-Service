@@ -2,7 +2,7 @@ import { useNavigate, useSearchParams } from '@solidjs/router';
 import { createSignal, Show } from 'solid-js';
 import { api, ApiError } from '../api';
 import { t } from '../i18n';
-import { setMe, ThemeToggle } from '../Layout';
+import { setMe } from '../Layout';
 import { errMsg, ErrorNote, Spinner } from '../ui';
 
 export default function Login() {
@@ -40,15 +40,9 @@ export default function Login() {
 
   return (
     <div class="flex min-h-screen flex-col items-center justify-center px-4 py-10">
-      <div class="mb-4 flex w-full max-w-sm items-center justify-between">
-        <div class="flex items-center gap-1.5 font-semibold tracking-tight">
-          <span class="inline-block size-2.5 rounded-sm bg-emerald-500" />
-          {t('app_name')}
-        </div>
-        <ThemeToggle />
-      </div>
-      <form class="card w-full max-w-sm space-y-3 p-5" onSubmit={submit}>
-        <h1 class="text-base font-semibold">{t('login_title')}</h1>
+      <div class="metal mb-6 text-[15px] font-bold tracking-[.18em]">INDEXER HUB</div>
+      <form class="panel w-full max-w-sm space-y-4 p-6" onSubmit={submit}>
+        <h1 class="text-[18px] font-semibold text-t1">{t('login_title')}</h1>
         <label class="block">
           <span class="label">{t('login_login')}</span>
           <input class="input" name="username" autocomplete="username" autocapitalize="none" spellcheck={false} required value={login()} onInput={(e) => setLogin(e.currentTarget.value)} />
@@ -60,7 +54,7 @@ export default function Login() {
         <Show when={err()}>
           <ErrorNote>{err()}</ErrorNote>
         </Show>
-        <button class="btn btn-primary w-full py-1.5" type="submit" disabled={busy()}>
+        <button class="btn btn-primary w-full" type="submit" disabled={busy()}>
           <Show when={busy()}>
             <Spinner />
           </Show>

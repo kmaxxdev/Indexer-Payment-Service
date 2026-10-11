@@ -138,7 +138,7 @@ function ChainCard(props: { ctx: ProjectCtx; pc: Accessor<ProjectChain> }) {
       </div>
 
       <Show when={open()}>
-        <div class="space-y-3 border-t border-zinc-200 px-3 py-3 dark:border-zinc-800">
+        <div class="space-y-3 border-t border-line px-3 py-3">
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-[10rem_1fr]">
             <div>
               <span class="label">{t('pj_tenant_id')}</span>
@@ -347,7 +347,7 @@ function TestResult(props: { r: ChainTest }) {
       </Show>
       {/* the service query never fails the test: its error is a warning */}
       <Show when={props.r.serviceError}>
-        <span class="mono w-full break-all text-amber-700 dark:text-amber-400">{props.r.serviceError}</span>
+        <span class="mono w-full break-all text-warn">{props.r.serviceError}</span>
       </Show>
     </span>
   );

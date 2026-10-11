@@ -51,6 +51,8 @@ export type Config = {
   panelMask: string | null;
   /** HUB_MASK_DECOY: what "no route" answers with a mask, like Traefik: 503 "no available server" (default) or 404. */
   maskDecoy: 503 | 404;
+  /** HUB_TELEGRAM_BOT_TOKEN + HUB_TELEGRAM_CHAT_ID: health alerts; null (off) unless both are set. */
+  telegram: { token: string; chatId: string } | null;
 };
 
 /** First path segments the edge's system routes own (docs/PLAN.md "Edge v2"); a mask may not be one of them. */
@@ -165,6 +167,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, version = '0.0.
     publicHost: host(env.HUB_PUBLIC_HOST)?.replace(/^https?:\/\//, '').replace(/\/+$/, '') || null,
     privateAddr: env.HUB_PRIVATE_ADDR?.trim() || '10.0.5.1',
     dragonflyUrl: dragonflyUrlFromEnv(env),
+    telegram: env.HUB_TELEGRAM_BOT_TOKEN?.trim() && env.HUB_TELEGRAM_CHAT_ID?.trim() ? { token: env.HUB_TELEGRAM_BOT_TOKEN.trim(), chatId: env.HUB_TELEGRAM_CHAT_ID.trim() } : null,
     depositsStream: env.HUB_DEPOSITS_STREAM?.trim() || 'hub:deposits',
     publishPorts: Object.fromEntries(Object.entries(PUBLISH_PORTS).map(([c, p]) => [c, int(env, p.env, p.port)])) as Record<ChainId, number>,
     dragonflyPublishPort: int(env, 'DRAGONFLY_PUBLISH_PORT', 21640),

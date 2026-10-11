@@ -34,10 +34,10 @@ export function ToastHost() {
         <For each={toasts()}>
           {(x) => (
             <div
-              class="pointer-events-auto max-w-lg rounded-md px-3 py-2 text-sm shadow-lg"
+              class="pointer-events-auto max-w-lg rounded-md border px-4 py-2.5 text-[14px] shadow-lg"
               classList={{
-                'bg-emerald-700 text-white': x.kind === 'ok',
-                'bg-red-700 text-white': x.kind === 'err',
+                'border-line-strong bg-raised text-t1': x.kind === 'ok',
+                'border-risk-line bg-risk-band text-risk': x.kind === 'err',
               }}
               onClick={() => setToasts((l) => l.filter((y) => y.id !== x.id))}
             >
@@ -130,10 +130,10 @@ export function componentState(c: ComponentSummary): { tone: Tone; label: Key } 
 }
 
 const dotCls: Record<Tone, string> = {
-  green: 'bg-emerald-500 shadow-[0_0_6px] shadow-emerald-500/60',
-  amber: 'bg-amber-400 shadow-[0_0_6px] shadow-amber-400/60',
-  grey: 'bg-zinc-400 dark:bg-zinc-600',
-  red: 'bg-red-500 shadow-[0_0_6px] shadow-red-500/60',
+  green: 'bg-emerald-400/80',
+  amber: 'bg-warn',
+  grey: 'border border-dashed border-zinc-500',
+  red: 'bg-risk',
 };
 const badgeCls: Record<Tone, string> = { green: 'badge-green', amber: 'badge-amber', grey: 'badge-grey', red: 'badge-red' };
 
@@ -171,7 +171,7 @@ export function Switch(props: { checked: boolean; onChange: (v: boolean) => void
       title={props.label}
       disabled={props.disabled}
       class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-50"
-      classList={{ 'bg-emerald-600': props.checked, 'bg-zinc-300 dark:bg-zinc-700': !props.checked }}
+      classList={{ 'bg-accent': props.checked, 'bg-zinc-700': !props.checked }}
       onClick={(e) => {
         e.stopPropagation();
         props.onChange(!props.checked);
@@ -214,20 +214,25 @@ export function ActionButton(props: JSX.ButtonHTMLAttributes<HTMLButtonElement> 
 }
 
 export function ErrorNote(props: { children: JSX.Element }) {
-  return <div class="rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">{props.children}</div>;
+  return (
+    <div class="rounded-lg border border-risk-line bg-risk-band px-4 py-3 text-[15px] text-risk" role="alert">
+      {props.children}
+    </div>
+  );
 }
 
 export function Empty(props: { children: JSX.Element }) {
-  return <div class="muted px-2 py-6 text-center text-sm">{props.children}</div>;
+  return <div class="t3 px-4 py-8 text-center text-[15px]">{props.children}</div>;
 }
 
+/** Page title (28 px, silver) with actions on the right and an optional sub-line. */
 export function PageHeader(props: { title: string; children?: JSX.Element; sub?: JSX.Element }) {
   return (
-    <div class="mb-3 flex flex-wrap items-center gap-2">
-      <h1 class="mr-auto text-lg font-semibold">{props.title}</h1>
+    <div class="mb-5 flex flex-wrap items-center gap-3">
+      <h1 class="metal mr-auto text-[28px] leading-tight font-semibold">{props.title}</h1>
       {props.children}
       <Show when={props.sub}>
-        <div class="muted w-full text-sm">{props.sub}</div>
+        <div class="t2 w-full text-[15px]">{props.sub}</div>
       </Show>
     </div>
   );
@@ -394,9 +399,9 @@ export function CopyButton(props: { text: string; class?: string }) {
 export function Bar(props: { frac: number | null; tone?: Tone }) {
   const pct = () => Math.max(0, Math.min(1, props.frac ?? 0)) * 100;
   const tone = () => props.tone ?? (pct() > 90 ? 'red' : pct() > 75 ? 'amber' : 'green');
-  const cls: Record<Tone, string> = { green: 'bg-emerald-500', amber: 'bg-amber-400', red: 'bg-red-500', grey: 'bg-zinc-400' };
+  const cls: Record<Tone, string> = { green: 'bg-t3', amber: 'bg-warn', red: 'bg-risk', grey: 'bg-zinc-600' };
   return (
-    <div class="h-2 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+    <div class="h-1.5 w-full overflow-hidden rounded-full bg-line-soft">
       <div class={`h-full rounded-full ${cls[tone()]}`} style={{ width: `${pct()}%` }} />
     </div>
   );
@@ -437,7 +442,7 @@ export function Modal(props: { open: boolean; title: string; onClose: () => void
 
 /** Amber "copy it now" note. */
 export function OnceNote(props: { children: JSX.Element }) {
-  return <div class="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">{props.children}</div>;
+  return <div class="rounded-lg border border-warn-line bg-warn-band px-4 py-3 text-[14.5px] text-warn">{props.children}</div>;
 }
 
 /** A secret value with a copy button (selectable, wraps). */
@@ -451,6 +456,205 @@ export function SecretValue(props: { label?: string; value: string }) {
         <code class="mono flex-1 rounded bg-zinc-100 px-2 py-1.5 text-[13px] break-all select-all dark:bg-zinc-950">{props.value}</code>
         <CopyButton text={props.value} />
       </div>
+    </div>
+  );
+}
+
+// ---------- v2 primitives (docs: R-Spec) ----------
+// Panel / SectionTitle / StatusPill / Num / Hash / Cell / Th / TableBox / Button / PrimaryButton / ErrorState / ComingSoon
+
+/** Graphite panel (#131418, 1 px #262930, radius 8). `flush` drops the padding (for tables). */
+export function Panel(props: { children: JSX.Element; class?: string; flush?: boolean; label?: string }) {
+  return (
+    <section class={`panel ${props.flush ? 'overflow-hidden' : 'px-[22px] py-5'} ${props.class ?? ''}`} aria-label={props.label}>
+      {props.children}
+    </section>
+  );
+}
+
+/** Section heading: 18 px title, dim hint after it, actions on the right. */
+export function SectionTitle(props: { title: string; hint?: JSX.Element; children?: JSX.Element; id?: string }) {
+  return (
+    <div class="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+      <h2 id={props.id} class="text-[18px] font-semibold text-t1">
+        {props.title}
+      </h2>
+      <Show when={props.hint}>
+        <span class="t3 text-[14px]">{props.hint}</span>
+      </Show>
+      <Show when={props.children}>
+        <div class="ml-auto flex flex-wrap items-center gap-2 self-center">{props.children}</div>
+      </Show>
+    </div>
+  );
+}
+
+/** Page title in the silver gradient (28 px). */
+export function PageTitle(props: { children: JSX.Element; class?: string }) {
+  return <h1 class={`metal text-[28px] leading-tight font-semibold ${props.class ?? ''}`}>{props.children}</h1>;
+}
+
+export type Level = 'ok' | 'warn' | 'risk' | 'off';
+const PILL_MARK: Record<Level, string> = { ok: '✓', warn: '▲', risk: '✕', off: '○' };
+
+/**
+ * Status = shape + word. ok is quiet text (no pill), warn "▲ word" amber, risk "✕ word" red, off "○ word" dashed.
+ * `bare`: hide the ok tick.
+ */
+export function StatusPill(props: { level: Level; children: JSX.Element; title?: string; class?: string; bare?: boolean }) {
+  return (
+    <span class={`pill pill-${props.level} ${props.class ?? ''}`} title={props.title}>
+      <Show when={!(props.bare && props.level === 'ok')}>
+        <span aria-hidden="true">{PILL_MARK[props.level]}</span>
+      </Show>
+      {props.children}
+    </span>
+  );
+}
+
+/** Map the older Tone onto a Level. */
+export const toneLevel = (t: Tone): Level => (t === 'red' ? 'risk' : t === 'amber' ? 'warn' : t === 'grey' ? 'off' : 'ok');
+
+/** A number: tabular, value bright, unit dim. `value` may be pre-formatted (fmtInt). */
+export function Num(props: { value: string | number | null | undefined; unit?: string; class?: string; dim?: boolean }) {
+  const v = () => (props.value == null || props.value === '' ? t('na') : typeof props.value === 'number' ? props.value.toLocaleString('en-US').replace(/,/g, ' ') : props.value);
+  return (
+    <span class={`num ${props.dim ? 't2' : 't1'} font-medium ${props.class ?? ''}`}>
+      {v()}
+      <Show when={props.unit}>
+        <span class="t3 font-normal"> {props.unit}</span>
+      </Show>
+    </span>
+  );
+}
+
+/** "a81c0f5e…e0a" → "a81c 0f5e ··· 5e44 e0a": groups of four, the middle folded. Keeps 0x / short prefixes whole. */
+export function foldHash(s: string, head = 8, tail = 7): string {
+  const group = (x: string) => x.replace(/(.{4})(?=.)/g, '$1 ');
+  const pre = s.startsWith('0x') ? '0x' : '';
+  const body = s.slice(pre.length);
+  if (body.length <= head + tail + 2) return pre + group(body);
+  return `${pre}${group(body.slice(0, head))} ··· ${group(body.slice(-tail))}`;
+}
+
+/** Hash or address in mono: grouped, folded in the middle, full value on hover and in Copy. */
+export function Hash(props: { value: string; href?: string | null; copy?: boolean; head?: number; tail?: number; class?: string; label?: string }) {
+  const text = () => foldHash(props.value, props.head, props.tail);
+  return (
+    <span class={`inline-flex items-center gap-2 ${props.class ?? ''}`}>
+      <Show
+        when={props.href}
+        fallback={
+          <span class="mono t2 text-[14px] tracking-[.02em] whitespace-nowrap" title={props.value}>
+            {text()}
+          </span>
+        }
+      >
+        <a class="mono link text-[14px] tracking-[.02em] whitespace-nowrap" href={props.href!} target={props.href!.startsWith('http') ? '_blank' : undefined} rel="noopener noreferrer" title={props.value}>
+          {text()}
+        </a>
+      </Show>
+      <Show when={props.copy !== false}>
+        <CopyLink text={props.value} label={props.label} />
+      </Show>
+    </span>
+  );
+}
+
+/** Small outlined "Copy" (R-Spec hash copy). */
+export function CopyLink(props: { text: string; label?: string }) {
+  const [done, setDone] = createSignal(false);
+  return (
+    <button
+      type="button"
+      class="rounded border border-line-strong px-2 py-px text-[12.5px] text-link hover:text-link-hover"
+      aria-label={props.label ? t('copy_full', { what: props.label }) : t('copy')}
+      onClick={async (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        if (await copyText(props.text)) {
+          setDone(true);
+          setTimeout(() => setDone(false), 1500);
+        }
+      }}
+    >
+      {done() ? t('copied') : t('copy')}
+    </button>
+  );
+}
+
+/** Table box: scrolls sideways inside the panel at phone width. Use with <table class="tbl">. */
+export function TableBox(props: { children: JSX.Element; footer?: JSX.Element; class?: string }) {
+  return (
+    <div class={`panel overflow-hidden ${props.class ?? ''}`}>
+      <div class="overflow-x-auto">{props.children}</div>
+      <Show when={props.footer}>
+        <div class="t3 border-t border-line-soft px-[18px] py-3 text-[13.5px]">{props.footer}</div>
+      </Show>
+    </div>
+  );
+}
+
+/** Table header cell; `right` for numbers. */
+export function Th(props: { children?: JSX.Element; right?: boolean; class?: string }) {
+  return <th class={`${props.right ? 'r' : ''} ${props.class ?? ''}`}>{props.children}</th>;
+}
+
+/** Table cell: main value plus an optional second fact as a dim sub-line in the same cell. */
+export function Cell(props: { children?: JSX.Element; sub?: JSX.Element; right?: boolean; strong?: boolean; class?: string; subClass?: string }) {
+  return (
+    <td class={`${props.right ? 'r' : ''} ${props.class ?? ''}`}>
+      <Show when={props.strong} fallback={props.children}>
+        <span class="text-[15.5px] font-semibold text-t1">{props.children}</span>
+      </Show>
+      <Show when={props.sub !== undefined && props.sub !== null && props.sub !== ''}>
+        <span class={`sub ${props.subClass ?? ''}`}>{props.sub}</span>
+      </Show>
+    </td>
+  );
+}
+
+type BtnProps = JSX.ButtonHTMLAttributes<HTMLButtonElement> & { size?: 'sm' };
+
+/** Neutral button. */
+export function Button(props: BtnProps) {
+  const [local, rest] = splitProps(props, ['class', 'size', 'type']);
+  return <button type={local.type ?? 'button'} class={`btn ${local.size === 'sm' ? 'btn-sm' : ''} ${local.class ?? ''}`} {...rest} />;
+}
+
+/** The one violet button per screen: the next step. */
+export function PrimaryButton(props: BtnProps) {
+  const [local, rest] = splitProps(props, ['class']);
+  return <Button class={`btn-primary ${local.class ?? ''}`} {...rest} />;
+}
+
+/** Inline error box with an optional retry. */
+export function ErrorState(props: { children: JSX.Element; onRetry?: () => void }) {
+  return (
+    <div class="panel flex flex-wrap items-center gap-3 px-[22px] py-4" role="alert">
+      <StatusPill level="risk">{t('error')}</StatusPill>
+      <span class="t2 min-w-0 flex-1 text-[15px]">{props.children}</span>
+      <Show when={props.onRetry}>
+        <Button size="sm" onClick={() => props.onRetry?.()}>
+          {t('hm_retry')}
+        </Button>
+      </Show>
+    </div>
+  );
+}
+
+/** Placeholder page body for pages not built yet. */
+export function ComingSoon(props: { title: string; children?: JSX.Element }) {
+  return (
+    <div class="flex flex-col gap-5">
+      <PageTitle>{props.title}</PageTitle>
+      <Panel>
+        <div class="text-[18px] font-semibold text-t1">{t('coming_soon')}</div>
+        <div class="t2 mt-1 text-[15px]">{t('coming_soon_sub')}</div>
+        <Show when={props.children}>
+          <div class="mt-4">{props.children}</div>
+        </Show>
+      </Panel>
     </div>
   );
 }

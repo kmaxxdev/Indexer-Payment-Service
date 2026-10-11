@@ -35,11 +35,11 @@ export default function UsersPage() {
     <div class="space-y-6">
       <section>
         <div class="mb-2 flex items-center gap-2">
-          <h1 class="mr-auto text-lg font-semibold">{t('us_title')}</h1>
+          <h1 class="metal mr-auto text-[28px] leading-tight font-semibold">{t('us_title')}</h1>
         </div>
         <div class="muted mb-3 space-y-1 text-sm">
           <p>{t('us_note')}</p>
-          <code class="mono block overflow-x-auto rounded bg-zinc-200 px-2 py-1 text-xs whitespace-nowrap text-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
+          <code class="mono block overflow-x-auto rounded bg-zinc-200 px-2 py-1 text-[12.5px] whitespace-nowrap text-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
             docker exec -it &lt;panel&gt; hub user add|reset|list|disable|enable|delete &lt;login&gt; · hub sessions revoke &lt;login&gt;
           </code>
         </div>
@@ -102,7 +102,7 @@ export default function UsersPage() {
 
       <section>
         <div class="mb-2 flex flex-wrap items-center gap-2">
-          <h2 class="mr-auto text-lg font-semibold">{t('au_title')}</h2>
+          <h2 class="mr-auto text-[18px] font-semibold text-t1">{t('au_title')}</h2>
           <input class="input max-w-xs" placeholder={t('filter')} value={filter()} onInput={(e) => setFilter(e.currentTarget.value)} />
           <button class="btn btn-sm" disabled={audit.loading()} onClick={() => void audit.refresh()}>
             <Show when={audit.loading()}>
@@ -143,12 +143,12 @@ export default function UsersPage() {
                       <tr>
                         <td class="whitespace-nowrap tabular-nums">{fmtTime(a.at)}</td>
                         <td class="mono">{a.user ?? t('na')}</td>
-                        <td class="mono text-xs whitespace-nowrap">{a.ip ?? ''}</td>
+                        <td class="mono text-[12.5px] whitespace-nowrap">{a.ip ?? ''}</td>
                         <td>
                           <span class="badge badge-grey mono">{a.action}</span>
                         </td>
-                        <td class="mono text-xs">{a.target ?? ''}</td>
-                        <td class="mono min-w-48 text-xs break-all">{a.detail ?? ''}</td>
+                        <td class="mono text-[12.5px]">{a.target ?? ''}</td>
+                        <td class="mono min-w-48 text-[12.5px] break-all">{a.detail ?? ''}</td>
                       </tr>
                     )}
                   </For>
@@ -158,7 +158,7 @@ export default function UsersPage() {
           </Show>
         </div>
         <Show when={filter() && audit.data()}>
-          <p class="muted mt-1 text-xs">{t('au_shown', { n: entries().length, total: audit.data()!.length })}</p>
+          <p class="muted mt-1 text-[12.5px]">{t('au_shown', { n: entries().length, total: audit.data()!.length })}</p>
         </Show>
       </section>
     </div>

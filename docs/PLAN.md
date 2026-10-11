@@ -414,3 +414,19 @@ connect snippets; `HUB_PANEL_MASK`, `HUB_MASK_DECOY`.
   - The projects (meridian, polaris, app-zenith) were read for the move: only payments consumes the
     streams; `DRAGONFLY_URL` must stay on each project's own Dragonfly; README runbook corrected (the TRON
     cursor must be imported or `TRON_START_BLOCK` set, the old README claim of a 1500-block re-read was wrong).
+- 2026-10-11 UX v3: a panel that answers "is everything delivered?" and makes onboarding a few clicks.
+  - Server: `GET /api/health` (verdict, problems, pipeline, project readers, capacity),
+    `/api/projects/:slug/delivery` (stream readers via XINFO/XPENDING, credit check against the project's
+    `deposit_event`), `/api/search?q=` (txid, receiving address, project), `/api/deposits/:chain/:txid`
+    (five-stage trace); migration 5 (deposit indexes); optional Telegram alerts
+    (`HUB_TELEGRAM_BOT_TOKEN`/`HUB_TELEGRAM_CHAT_ID`). CSP allows Google Fonts.
+  - Nodes: `eth-node` (Erigon 3 + Caplin) and `bsc-node` (bnb-chain geth fast node) in compose, off by
+    default; EVM provider modes `public` (default), `quicknode`, `own` (custom URLs), and `hub-node` for
+    ethereum/bsc.
+  - UI: dark theme, top bar with search and the globe language menu (English/Русский), Home, Chains /
+    Chain, Nodes, System, Search + deposit trace, a five-step New project wizard ending in the .env for
+    payments, a Delivery tab on the project page. The mock server answers all new endpoints.
+  - Stubbed / rough: `behindSec` is block lag × approximate block time (null for solana/ton); search
+    does not look into the projects' Postgres wallets; node disk/sync figures in the UI are estimates;
+    leaving the wizard after step 1 leaves a draft project; server-provided component and mode labels
+    are English only; nothing was checked in a browser against the real server yet.

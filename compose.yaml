@@ -81,6 +81,9 @@ services:
       HUB_INSECURE_COOKIE: ${HUB_INSECURE_COOKIE:-0}
       # CIDRs whose X-Forwarded-For is believed (the edge and Coolify's Traefik); default: the private ranges
       HUB_TRUSTED_PROXIES: ${HUB_TRUSTED_PROXIES:-}
+      # optional health alerts to Telegram (off unless both are set)
+      HUB_TELEGRAM_BOT_TOKEN: ${HUB_TELEGRAM_BOT_TOKEN:-}
+      HUB_TELEGRAM_CHAT_ID: ${HUB_TELEGRAM_CHAT_ID:-}
       # published ports, for the connect snippets (keep in sync with the ports below)
       TRON_INDEXER_PUBLISH_PORT: ${TRON_INDEXER_PUBLISH_PORT:-20040}
       SOL_INDEXER_PUBLISH_PORT: ${SOL_INDEXER_PUBLISH_PORT:-21041}
@@ -355,6 +358,78 @@ services:
       EVM_RECENT_BLOCKS: ${OPTIMISM_RECENT_BLOCKS:-}
       INDEXER_RELOAD_INTERVAL_MS: ${OPTIMISM_INDEXER_RELOAD_INTERVAL_MS:-3600000}
     ports: ["${HUB_BIND_IP:-10.0.5.1}:${OPTIMISM_INDEXER_PUBLISH_PORT:-21048}:21048"]
+
+  # ── own EVM nodes (optional, OFF by default: switch on in the panel, then pick "Own node" on the
+  #    indexer). JSON-RPC 8545 stays inside the compose network (no host port); only P2P is published.
+  #    Disk: Erigon full ≈ 1.2 TB+, BSC fast node ≈ 1 TB+ (NVMe). ─────────────────────────────────────
+  eth-node:
+    <<: *common
+    build: { context: ., dockerfile: nodes/eth/node.Dockerfile }
+    # root so a fresh host directory needs no chown; init forwards SIGINT (the image's STOPSIGNAL)
+    user: "0:0"
+    init: true
+    # Erigon must flush its database: a SIGKILL after Docker's default 10 s can corrupt it
+    stop_grace_period: 300s
+    mem_limit: ${ETH_NODE_MEM_LIMIT:-32g}
+    cpus: ${ETH_NODE_CPUS:-8}
+    environment:
+      HUB_COMPONENT: eth-node
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${ETH_NODE_DISABLED:-1}
+      ETH_NODE_PRUNE_MODE: ${ETH_NODE_PRUNE_MODE:-full}
+      ETH_NODE_P2P_PORT: ${ETH_NODE_P2P_PORT:-30303}
+      ETH_NODE_TORRENT_PORT: ${ETH_NODE_TORRENT_PORT:-42069}
+      ETH_NODE_CL_PORT: ${ETH_NODE_CL_PORT:-4000}
+      ETH_NODE_CL_TCP_PORT: ${ETH_NODE_CL_TCP_PORT:-4001}
+      ETH_NODE_MAX_PEERS: ${ETH_NODE_MAX_PEERS:-100}
+      ETH_NODE_TORRENT_DOWNLOAD_RATE: ${ETH_NODE_TORRENT_DOWNLOAD_RATE:-}
+      ETH_NODE_EXTRA_ARGS: ${ETH_NODE_EXTRA_ARGS:-}
+    volumes:
+      - "${ETH_NODE_DATA_DIR:-/data/eth-node}:/data"
+    ports:
+      - "${ETH_NODE_P2P_PORT:-30303}:${ETH_NODE_P2P_PORT:-30303}/tcp"
+      - "${ETH_NODE_P2P_PORT:-30303}:${ETH_NODE_P2P_PORT:-30303}/udp"
+      - "${ETH_NODE_TORRENT_PORT:-42069}:${ETH_NODE_TORRENT_PORT:-42069}/tcp"
+      - "${ETH_NODE_TORRENT_PORT:-42069}:${ETH_NODE_TORRENT_PORT:-42069}/udp"
+      - "${ETH_NODE_CL_PORT:-4000}:${ETH_NODE_CL_PORT:-4000}/udp"
+      - "${ETH_NODE_CL_TCP_PORT:-4001}:${ETH_NODE_CL_TCP_PORT:-4001}/tcp"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --header 'Content-Type: application/json' --post-data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}' http://127.0.0.1:8545"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 3600s
+
+  bsc-node:
+    <<: *common
+    build: { context: ., dockerfile: nodes/bsc/node.Dockerfile }
+    user: "0:0"
+    init: true
+    stop_grace_period: 300s
+    mem_limit: ${BSC_NODE_MEM_LIMIT:-32g}
+    cpus: ${BSC_NODE_CPUS:-8}
+    environment:
+      HUB_COMPONENT: bsc-node
+      HUB_INTERNAL_TOKEN: ${HUB_INTERNAL_TOKEN:?set HUB_INTERNAL_TOKEN}
+      HUB_DISABLED: ${BSC_NODE_DISABLED:-1}
+      BSC_CONFIG_URL: ${BSC_CONFIG_URL:-}
+      BSC_NODE_P2P_PORT: ${BSC_NODE_P2P_PORT:-30311}
+      BSC_NODE_CACHE_MB: ${BSC_NODE_CACHE_MB:-8000}
+      BSC_NODE_TX_HISTORY: ${BSC_NODE_TX_HISTORY:-360000}
+      BSC_NODE_TRIES_VERIFY_MODE: ${BSC_NODE_TRIES_VERIFY_MODE:-none}
+      BSC_NODE_MAX_PEERS: ${BSC_NODE_MAX_PEERS:-200}
+      BSC_NODE_EXTRA_ARGS: ${BSC_NODE_EXTRA_ARGS:-}
+    volumes:
+      - "${BSC_NODE_DATA_DIR:-/data/bsc-node}:/data"
+    ports:
+      - "${BSC_NODE_P2P_PORT:-30311}:${BSC_NODE_P2P_PORT:-30311}/tcp"
+      - "${BSC_NODE_P2P_PORT:-30311}:${BSC_NODE_P2P_PORT:-30311}/udp"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --header 'Content-Type: application/json' --post-data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}' http://127.0.0.1:8545"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 3600s
 
   # ── pump.fun trades observer (ingest: the shared market-data plane) ────────────────────────────
   # Writes ClickHouse + the bus Dragonfly of the falcon stack (their 10.0.5.1 ports), not the hub's

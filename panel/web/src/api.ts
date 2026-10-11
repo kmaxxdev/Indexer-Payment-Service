@@ -124,7 +124,7 @@ export function onUnauthorized(fn: () => void) {
   unauthorizedHandler = fn;
 }
 
-async function request<T = unknown>(method: string, path: string, body?: unknown, opts: { noAuthRedirect?: boolean } = {}): Promise<T> {
+export async function request<T = unknown>(method: string, path: string, body?: unknown, opts: { noAuthRedirect?: boolean } = {}): Promise<T> {
   const headers: Record<string, string> = { 'X-Requested-With': 'hub', Accept: 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
@@ -158,27 +158,27 @@ async function request<T = unknown>(method: string, path: string, body?: unknown
 
 // ---------- normalisers ----------
 
-type Obj = Record<string, unknown>;
-function isObj(v: unknown): v is Obj {
+export type Obj = Record<string, unknown>;
+export function isObj(v: unknown): v is Obj {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
-function str(v: unknown): string | null {
+export function str(v: unknown): string | null {
   return typeof v === 'string' ? v : typeof v === 'number' ? String(v) : null;
 }
-function num(v: unknown): number | null {
+export function num(v: unknown): number | null {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
   if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
   return null;
 }
-function bool(v: unknown, d = false): boolean {
+export function bool(v: unknown, d = false): boolean {
   return typeof v === 'boolean' ? v : v === 1 || v === '1' || v === 'true' ? true : v === 0 || v === '0' || v === 'false' ? false : d;
 }
-function pick(o: Obj, ...keys: string[]): unknown {
+export function pick(o: Obj, ...keys: string[]): unknown {
   for (const k of keys) if (o[k] !== undefined) return o[k];
   return undefined;
 }
 /** Accept a bare array or `{<key>: [...]}` / `{items: [...]}`. */
-function list(v: unknown, ...keys: string[]): unknown[] {
+export function list(v: unknown, ...keys: string[]): unknown[] {
   if (Array.isArray(v)) return v;
   if (isObj(v)) {
     for (const k of [...keys, 'items', 'data', 'rows']) if (Array.isArray(v[k])) return v[k] as unknown[];
@@ -363,7 +363,7 @@ function normTron(v: unknown): TronNode {
   };
 }
 
-function strList(v: unknown): string[] {
+export function strList(v: unknown): string[] {
   if (Array.isArray(v)) return v.map((x) => String(x)).filter(Boolean);
   if (typeof v === 'string') return v.split(/[\s,]+/).filter(Boolean);
   return [];
@@ -600,7 +600,7 @@ function normWallet(v: unknown): Wallet {
   };
 }
 
-function normDeposit(v: unknown, i: number): Deposit {
+export function normDeposit(v: unknown, i: number): Deposit {
   const o = isObj(v) ? v : {};
   return {
     id: num(o.id) ?? -i,
@@ -646,7 +646,7 @@ function normStats(v: unknown): ProjectStats {
   return { chains, recorder: rec ? { ok: bool(rec.ok), lastAt: str(pick(rec, 'lastAt', 'last_at')), error: str(rec.error) } : null };
 }
 
-function qs(p: Record<string, string | number | null | undefined>): string {
+export function qs(p: Record<string, string | number | null | undefined>): string {
   const u = new URLSearchParams();
   for (const [k, v] of Object.entries(p)) if (v !== null && v !== undefined && v !== '') u.set(k, String(v));
   const s = u.toString();
@@ -655,7 +655,7 @@ function qs(p: Record<string, string | number | null | undefined>): string {
 
 // ---------- endpoints ----------
 
-const enc = encodeURIComponent;
+export const enc = encodeURIComponent;
 const q = (restart?: boolean) => (restart ? '?apply=restart' : '');
 
 export const api = {

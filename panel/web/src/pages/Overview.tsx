@@ -34,7 +34,7 @@ export default function Overview() {
   return (
     <div>
       <div class="mb-3 flex flex-wrap items-center gap-2">
-        <h1 class="mr-auto text-lg font-semibold">{t('nav_overview')}</h1>
+        <h1 class="metal mr-auto text-[28px] leading-tight font-semibold">{t('nav_components')}</h1>
         <span class="muted text-xs">
           {t('ov_auto')}
           <Show when={poll.paused()}> · {t('ov_paused')}</Show>

@@ -229,6 +229,11 @@ export class Hub {
     return this.getJson(`${def.url}${pathAndQuery}`, { headers: token ? { 'X-Indexer-Token': token } : {} });
   }
 
+  /** The last raw /status JSON of a component (null when none / not running). */
+  liveStatus(id: string): unknown {
+    return this.l(id).status;
+  }
+
   /** When the component's container last started (docker inspect), null when unknown. */
   startedAt(id: string): string | null {
     const ins = this.l(id).inspect;

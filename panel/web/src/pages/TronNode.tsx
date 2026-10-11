@@ -12,7 +12,7 @@ type PruneKey = (typeof PRUNE_KEYS)[number];
 
 const STATE_TONE: Record<PruneState, Tone> = { idle: 'grey', requested: 'amber', running: 'amber', pending: 'amber', rollback: 'red' };
 
-export default function TronNodePage() {
+export default function TronNodePage(props: { embedded?: boolean } = {}) {
   const poll = createPoll(() => api.tron(), () => 10_000);
   const comp = createPoll(() => api.component('tron-node'), () => 30_000);
   const [now, setNow] = createSignal(Date.now());
@@ -22,9 +22,11 @@ export default function TronNodePage() {
   return (
     <div>
       <div class="mb-3 flex flex-wrap items-center gap-2">
-        <h1 class="text-lg font-semibold">{t('tn_title')}</h1>
+        <Show when={!props.embedded}>
+          <h1 class="metal text-[28px] leading-tight font-semibold">{t('tn_title')}</h1>
+        </Show>
         <Show when={comp.data()}>{(c) => <StateBadge c={c()} />}</Show>
-        <A href="/c/tron-node" class="muted text-xs hover:underline">
+        <A href="/c/tron-node" class="muted text-[12.5px] hover:underline">
           tron-node →
         </A>
         <button
@@ -119,14 +121,14 @@ function DbCard(props: { n: TronNode; now: number; reload: () => Promise<void> }
       }
     >
       <div class="text-2xl font-semibold tabular-nums">{fmtBytes(props.n.db.bytes)}</div>
-      <div class="muted mb-3 text-xs">
+      <div class="muted mb-3 text-[12.5px]">
         <Show when={props.n.db.measuring} fallback={<span title={fmtTime(props.n.db.measuredAt)}>{t('tn_measured', { x: fmtAgo(props.n.db.measuredAt, props.now) })}</span>}>
           <Spinner /> {t('tn_measuring')}
         </Show>
       </div>
       <div class="label">{t('tn_fs')}</div>
       <Bar frac={used()} />
-      <div class="muted mt-1 text-xs tabular-nums">{t('tn_free_of', { free: fmtBytes(fs().freeBytes), total: fmtBytes(fs().totalBytes) })}</div>
+      <div class="muted mt-1 text-[12.5px] tabular-nums">{t('tn_free_of', { free: fmtBytes(fs().freeBytes), total: fmtBytes(fs().totalBytes) })}</div>
     </Card>
   );
 }
@@ -199,7 +201,7 @@ function PruneCard(props: { n: TronNode; reload: () => Promise<void> }) {
         <Show when={props.n.prune.pending}>
           {(p) => (
             <Row label={t('tn_pending_info')}>
-              <span class="mono text-xs">
+              <span class="mono text-[12.5px]">
                 {Object.entries(p())
                   .map(([k, v]) => `${k}=${v}`)
                   .join(' · ')}
@@ -218,7 +220,7 @@ function PruneCard(props: { n: TronNode; reload: () => Promise<void> }) {
           {t('tn_prune_now')}
         </ActionButton>
         <Show when={st() !== 'idle'}>
-          <p class="muted mt-1 text-xs">{t('tn_prune_busy')}</p>
+          <p class="muted mt-1 text-[12.5px]">{t('tn_prune_busy')}</p>
         </Show>
       </div>
     </Card>
@@ -246,7 +248,7 @@ function VersionCard(props: { n: TronNode }) {
       </Show>
       <div class="mb-3 flex flex-wrap gap-x-6 gap-y-1 text-sm">
         <Show when={v().checkedAt}>
-          <div class="muted w-full text-xs" title={fmtTime(v().checkedAt)}>
+          <div class="muted w-full text-[12.5px]" title={fmtTime(v().checkedAt)}>
             {t('tn_checked', { x: fmtAgo(v().checkedAt) })}
           </div>
         </Show>
@@ -272,17 +274,17 @@ function VersionCard(props: { n: TronNode }) {
                     </a>
                   </Show>
                   <Show when={r.name && r.name !== r.tag}>
-                    <span class="muted text-xs">{r.name}</span>
+                    <span class="muted text-[12.5px]">{r.name}</span>
                   </Show>
-                  <span class="muted text-xs">{fmtDate(r.publishedAt)}</span>
+                  <span class="muted text-[12.5px]">{fmtDate(r.publishedAt)}</span>
                   <Show when={r.mandatory}>
                     <ToneBadge tone="red">{t('tn_mandatory')}</ToneBadge>
                   </Show>
                 </div>
                 <Show when={r.body}>
                   <details class="mt-1">
-                    <summary class="muted cursor-pointer text-xs select-none">{t('tn_notes')}</summary>
-                    <pre class="mt-1 max-h-80 overflow-auto rounded bg-zinc-50 p-2 text-[12px] whitespace-pre-wrap dark:bg-zinc-950">{r.body}</pre>
+                    <summary class="muted cursor-pointer text-[12.5px] select-none">{t('tn_notes')}</summary>
+                    <pre class="mt-1 max-h-80 overflow-auto rounded bg-zinc-50 p-2 text-[12.5px] whitespace-pre-wrap dark:bg-zinc-950">{r.body}</pre>
                   </details>
                 </Show>
               </li>
@@ -341,7 +343,7 @@ function SettingsCard(props: { c: ComponentDetail | undefined; rows: EnvRow[]; r
 
   return (
     <Card title={t('tn_settings')}>
-      <p class="muted mb-3 text-xs">{t('tn_settings_note')}</p>
+      <p class="muted mb-3 text-[12.5px]">{t('tn_settings_note')}</p>
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <For each={PRUNE_KEYS}>
           {(k) => {
@@ -360,7 +362,7 @@ function SettingsCard(props: { c: ComponentDetail | undefined; rows: EnvRow[]; r
                     setVals({ ...vals(), [k]: e.currentTarget.value });
                   }}
                 />
-                <span class="muted mt-0.5 block text-[11px]">
+                <span class="muted mt-0.5 block text-[12.5px]">
                   <span class="mono">{k}</span> · {t('tn_current', { v: eff() ?? t('na') })}
                 </span>
               </label>
@@ -411,7 +413,7 @@ function HistoryCard(props: { n: TronNode }) {
                     </td>
                     <td class="text-right whitespace-nowrap tabular-nums">{fmtGb(h.db_gb)}</td>
                     <td class="text-right whitespace-nowrap tabular-nums">{fmtGb(h.free_gb)}</td>
-                    <td class="min-w-48 text-xs break-words">{h.detail}</td>
+                    <td class="min-w-48 text-[12.5px] break-words">{h.detail}</td>
                   </tr>
                 )}
               </For>

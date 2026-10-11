@@ -8,7 +8,10 @@ import { Users } from './auth.ts';
 import { appRoot, ConfigError, loadConfig } from './config.ts';
 import { checkMasterKey, openDb, pruneAudit } from './db.ts';
 import { DockerClient } from './docker.ts';
+import { Alerter } from './alerts.ts';
 import { Dragonfly } from './dragonfly.ts';
+import { HealthService } from './health.ts';
+import { StreamAdmin } from './streams.ts';
 import { ProjectDb } from './projectdb.ts';
 import { ProjectService } from './projects.ts';
 import { Recorder, RedisDepositSource } from './recorder.ts';
@@ -70,6 +73,18 @@ async function main(): Promise<void> {
   hub.tenants = projects;
   const recorder = new Recorder(db, new RedisDepositSource(cfg.dragonflyUrl, cfg.depositsStream, log), log, [cfg.dragonflyUrl]);
   const edge = new EdgeService(db, cfg, log);
+  const streams = new StreamAdmin(cfg.dragonflyUrl, log);
+  const health = new HealthService({ db, hub, projects, projectDb, streams, log });
+  const alerter = cfg.telegram
+    ? new Alerter({
+        db,
+        log,
+        token: cfg.telegram.token,
+        chatId: cfg.telegram.chatId,
+        panelUrl: cfg.publicHost ? `https://${cfg.publicHost}/${cfg.panelMask ? `${cfg.panelMask}/` : ''}` : null,
+        health: () => health.health(),
+      })
+    : null;
   const seeded = edge.seedDefaults();
   if (seeded) log.info(`edge: seeded ${seeded} default route(s)`);
   if (users.list().length === 0) log.warn('no users yet: create one with `docker exec -it <panel> hub user add <login>`');
@@ -77,7 +92,7 @@ async function main(): Promise<void> {
   const internal = serve({ fetch: createInternalApp({ cfg, hub, log }).fetch, port: cfg.internalPort, hostname: cfg.host }, (i) =>
     log.info(`internal API on :${i.port}`),
   );
-  const pub = serve({ fetch: createApp({ cfg, db, hub, edge, users, log, projects, projectDb, recorder }).fetch, port: cfg.port, hostname: cfg.host }, (i) =>
+  const pub = serve({ fetch: createApp({ cfg, db, hub, edge, users, log, projects, projectDb, recorder, health }).fetch, port: cfg.port, hostname: cfg.host }, (i) =>
     log.info(`panel ${cfg.version} on :${i.port} (web ${cfg.webDir}; ${cfg.panelMask ? `under the admin mask, decoy ${cfg.maskDecoy}` : 'at /, no admin mask'})`),
   );
 
@@ -86,6 +101,10 @@ async function main(): Promise<void> {
   void edge.pushOnStart(() => stopped);
   void projects.reconcileOnStart(() => stopped);
   recorder.start();
+  if (alerter) {
+    alerter.start();
+    log.info('telegram alerts on');
+  }
 
   const shutdown = (sig: string) => {
     if (stopped) return;
@@ -93,6 +112,8 @@ async function main(): Promise<void> {
     log.info(`${sig}: shutting down`);
     hub.stop();
     void recorder.stop();
+    alerter?.stop();
+    streams.close();
     dragonfly.close();
     void projectDb.closeAll();
     pub.close();

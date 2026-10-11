@@ -132,6 +132,12 @@ const MIGRATIONS: string[] = [
   `,
   // 4: the indexer's service wallets query (TENANT_<id>_SERVICE_SQL): NULL = the default, '' = off
   `ALTER TABLE project_chains ADD COLUMN service_sql TEXT;`,
+  // 5: health/search: per-chain recency, txid and address lookups (case-insensitive, prefix LIKE)
+  `
+  CREATE INDEX IF NOT EXISTS deposits_chain_recorded ON deposits(chain, recorded_at);
+  CREATE INDEX IF NOT EXISTS deposits_txid ON deposits(txid COLLATE NOCASE);
+  CREATE INDEX IF NOT EXISTS deposits_to ON deposits(to_addr COLLATE NOCASE);
+  `,
 ];
 
 export function openDb(file: string): DB {

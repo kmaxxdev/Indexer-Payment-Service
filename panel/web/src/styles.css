@@ -1,22 +1,65 @@
 @import 'tailwindcss';
 
+/* Dark only (docs: R-Spec). `dark:` variants stay so older pages keep working; <html> always has .dark. */
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+  --font-sans: 'Archivo', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+
+  /* R-Spec tokens */
+  --color-bg: #0b0c0e;
+  --color-bar: #0e0f12;
+  --color-panel: #131418;
+  --color-panel-hover: #16171c;
+  --color-raised: #1a1c21;
+  --color-line: #262930;
+  --color-line-soft: #1d1f24;
+  --color-line-strong: #33363c;
+  --color-t1: #edeef0;
+  --color-t2: #c2c5cc;
+  --color-t3: #9a9ea8;
+  --color-accent: #6b5bef;
+  --color-accent-hover: #7b6cf5;
+  --color-accent-line: #8b7bff;
+  --color-link: #b3a8ff;
+  --color-link-hover: #d2cbff;
+  --color-warn: #f5c566;
+  --color-warn-bg: rgb(242 179 61 / 0.14);
+  --color-warn-line: #4a3b17;
+  --color-warn-band: #17140c;
+  --color-risk: #f7868a;
+  --color-risk-bg: rgb(242 85 90 / 0.15);
+  --color-risk-line: #4d2326;
+  --color-risk-band: #1a0e10;
+
+  /* Older pages use the zinc scale: remap it onto the graphite tones so they read like the new ones. */
+  --color-zinc-50: #f4f5f6;
+  --color-zinc-100: #edeef0;
+  --color-zinc-200: #dcdee2;
+  --color-zinc-300: #c2c5cc;
+  --color-zinc-400: #9a9ea8;
+  --color-zinc-500: #9a9ea8;
+  --color-zinc-600: #6b6f78;
+  --color-zinc-700: #33363c;
+  --color-zinc-800: #262930;
+  --color-zinc-900: #131418;
+  --color-zinc-950: #0b0c0e;
 }
 
 @layer base {
   html {
-    @apply bg-zinc-100 text-zinc-900 antialiased;
-    font-size: 14px;
-  }
-  html.dark {
-    @apply bg-zinc-950 text-zinc-200;
+    background: var(--color-bg);
+    color: var(--color-t1);
+    color-scheme: dark;
+    font-family: var(--font-sans);
+    font-size: 15px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
   body {
-    @apply min-h-screen bg-zinc-100 dark:bg-zinc-950;
+    min-height: 100vh;
+    background: var(--color-bg);
   }
   button:not(:disabled),
   [role='button'] {
@@ -27,68 +70,200 @@
   .mono {
     font-family: var(--font-mono);
   }
+  :focus-visible {
+    outline: 2px solid var(--color-accent-line);
+    outline-offset: 2px;
+  }
 }
 
 @layer components {
-  .card {
-    @apply rounded-lg border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900;
+  /* text tones */
+  .t1 {
+    color: var(--color-t1);
   }
+  .t2 {
+    color: var(--color-t2);
+  }
+  .t3 {
+    color: var(--color-t3);
+  }
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+  .link {
+    color: var(--color-link);
+  }
+  .link:hover {
+    color: var(--color-link-hover);
+  }
+  .metal {
+    background: linear-gradient(180deg, #f6f7f9 0%, #b9bdc6 55%, #8f939c 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  /* panels */
+  .card,
+  .panel {
+    background: var(--color-panel);
+    border: 1px solid var(--color-line);
+    border-radius: 8px;
+  }
+
+  /* buttons: neutral by default, one violet primary per screen */
   .btn {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-[13px] font-medium whitespace-nowrap text-zinc-800 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700;
+    @apply inline-flex items-center justify-center gap-1.5 rounded-md px-3.5 py-2 text-[14px] font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50;
+    border: 1px solid var(--color-line-strong);
+    background: var(--color-raised);
+    color: var(--color-t1);
+  }
+  .btn:hover:not(:disabled) {
+    background: #22252b;
   }
   .btn-primary {
-    @apply border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-500 dark:border-emerald-600 dark:bg-emerald-600 dark:text-white dark:hover:bg-emerald-500;
+    border-color: var(--color-accent);
+    background: var(--color-accent);
+    color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--color-accent-hover);
+  }
+  /* violet outline: a pending action that is not the page's main step */
+  .btn-accent {
+    border-color: var(--color-accent);
+    color: var(--color-link-hover);
   }
   .btn-danger {
-    @apply border-red-600 bg-red-600 text-white hover:bg-red-500 dark:border-red-600 dark:bg-red-600 dark:text-white dark:hover:bg-red-500;
+    border-color: #b8383d;
+    background: #b8383d;
+    color: #fff;
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: #cc4449;
   }
   .btn-ghost {
-    @apply border-transparent bg-transparent hover:bg-zinc-200/60 dark:border-transparent dark:bg-transparent dark:hover:bg-zinc-800;
+    border-color: transparent;
+    background: transparent;
+    color: var(--color-t2);
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--color-raised);
+    color: var(--color-t1);
   }
   .btn-sm {
-    @apply px-2 py-0.5 text-xs;
+    @apply px-2.5 py-1 text-[13px];
   }
+
   .input {
-    @apply w-full rounded-md border border-zinc-300 bg-white px-2 py-1 text-[13px] text-zinc-900 placeholder:text-zinc-400 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:placeholder:text-zinc-500;
+    @apply w-full rounded-md px-3 py-2 text-[14px] focus:outline-none;
+    border: 1px solid var(--color-line-strong);
+    background: var(--color-bar);
+    color: var(--color-t1);
+  }
+  .input::placeholder {
+    color: var(--color-t3);
+  }
+  .input:focus {
+    border-color: var(--color-accent-line);
   }
   .label {
-    @apply mb-1 block text-xs font-medium text-zinc-500 dark:text-zinc-400;
+    @apply mb-1.5 block text-[13px] font-medium;
+    color: var(--color-t3);
   }
+
+  /* status pills (shape + word); colour only for status */
+  .pill {
+    @apply inline-flex items-center gap-1.5 rounded-full py-[3px] pr-2.5 pl-2 text-[13px] font-medium whitespace-nowrap;
+  }
+  .pill-warn {
+    background: var(--color-warn-bg);
+    color: var(--color-warn);
+  }
+  .pill-risk {
+    background: var(--color-risk-bg);
+    color: var(--color-risk);
+  }
+  .pill-off {
+    border: 1px dashed #3a3d44;
+    color: var(--color-t3);
+  }
+  .pill-ok {
+    color: var(--color-t3);
+    padding-left: 0;
+  }
+
+  /* older badge vocabulary, mapped onto the same pills */
   .badge {
-    @apply inline-flex items-center gap-1 rounded px-1.5 py-px text-[11px] font-medium whitespace-nowrap;
+    @apply inline-flex items-center gap-1 rounded-full px-2 py-px text-[12.5px] font-medium whitespace-nowrap;
   }
   .badge-grey {
-    @apply bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300;
+    background: var(--color-raised);
+    color: var(--color-t2);
   }
   .badge-green {
-    @apply bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300;
+    background: rgb(52 199 120 / 0.12);
+    color: #7fdcaa;
   }
   .badge-amber {
-    @apply bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300;
+    background: var(--color-warn-bg);
+    color: var(--color-warn);
   }
   .badge-red {
-    @apply bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300;
+    background: var(--color-risk-bg);
+    color: var(--color-risk);
   }
   .badge-blue {
-    @apply bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300;
+    background: rgb(90 160 242 / 0.14);
+    color: #8fc0f7;
   }
   .badge-violet {
-    @apply bg-violet-100 text-violet-800 dark:bg-violet-950 dark:text-violet-300;
+    background: rgb(107 91 239 / 0.18);
+    color: var(--color-link);
   }
+
+  /* tables: 14.5 px cells, rows >= 44 px, second facts as a sub-line */
   .tbl {
-    @apply w-full border-collapse text-left text-[13px];
+    @apply w-full border-collapse text-left;
+    font-size: 14.5px;
   }
   .tbl th {
-    @apply border-b border-zinc-200 px-2 py-1.5 text-xs font-medium whitespace-nowrap text-zinc-500 dark:border-zinc-800 dark:text-zinc-400;
+    @apply px-[18px] py-2.5 text-[13px] font-medium whitespace-nowrap;
+    color: var(--color-t3);
+    border-bottom: 1px solid var(--color-line);
   }
   .tbl td {
-    @apply border-b border-zinc-100 px-2 py-1.5 align-top dark:border-zinc-800/60;
+    @apply px-[18px] py-3 align-top;
+    color: var(--color-t2);
+    border-bottom: 1px solid var(--color-line-soft);
   }
+  .tbl tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  .tbl tbody tr:hover td {
+    background: var(--color-panel-hover);
+  }
+  .tbl .r {
+    text-align: right;
+  }
+  .sub {
+    display: block;
+    margin-top: 3px;
+    font-size: 12.5px;
+    color: var(--color-t3);
+  }
+
   .muted {
-    @apply text-zinc-500 dark:text-zinc-400;
+    color: var(--color-t3);
   }
   .section-title {
-    @apply mb-2 text-xs font-semibold tracking-wide text-zinc-500 uppercase dark:text-zinc-400;
+    @apply mb-2 text-[18px] font-semibold;
+    color: var(--color-t1);
+  }
+  .tag-new {
+    @apply rounded px-[7px] py-px text-[12.5px] whitespace-nowrap;
+    color: var(--color-link);
+    border: 1px dashed #5d52a8;
   }
 }
 

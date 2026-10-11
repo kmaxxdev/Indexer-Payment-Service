@@ -209,3 +209,27 @@ router base and API base from that tag (`web/src/base.ts`). Without a mask every
   the project's Postgres). `service` = rows of `serviceSql` (null when off or failed) and `serviceError`
   = its error, or a warning about rows without an address or with another type; it never sets `ok` or
   `error`. The count references `type` and `address`, so a query without either column fails here. `ProjectStats.recorder.lastAt` = the last successful read of `hub:deposits`.
+- Health (`src/server/health.ts`; shapes `Health`, `Delivery`, `SearchResult`, `DepositTrace` in
+  `src/shared/types.ts`):
+  - `GET /api/health` → `Health` (cached 10 s). Verdict `at_risk` with any risk problem, `degraded` with
+    any delay, else `ok`. Problems: indexer on but not running (risk), project reader stalled (risk:
+    oldest pending idle > 5 min, or unread entries while every consumer is idle > 5 min), deposits not
+    CREDITED > 10 min after detection (risk), indexer > 120 s behind or reporting unhealthy (delay), a
+    busy chain (≥ 24/day) quiet for 2 h (delay), a project chain with deposits and no consumer group
+    (delay), disk/memory capacity (warn → delay, risk → risk), a project chain whose indexer is off (info).
+    `behindSec` comes from the indexer's `/status` (`lag` blocks × block time; null for solana/ton).
+  - `GET /api/projects/:slug/delivery` → `Delivery` (cached 30 s per project). Readers from XINFO
+    GROUPS/CONSUMERS + XPENDING on `<chain>:deposits:<slug>`; credits from the project's
+    `deposit_event` (network, txid, log_index, address, status, created_at), read-only, txids in batches
+    of 500, matched on txid + address (any case), the same log index preferred. `creditCheck`: `off` (no
+    database URL), `no_table`, `error` (`creditError`), `ok`. `watched` = `/watch/count` `deposits`,
+    `inDb` = rows of the chain's `sql`.
+  - `GET /api/search?q=` → `SearchResult`: deposits by txid and wallets by receiving address (exact, any
+    case; prefix from 8 characters; at least 6), projects by slug or name. Hrefs: `/deposits/:chain/:txid`,
+    `/projects/:slug?chain=&q=<address>`, `/projects/:slug`.
+  - `GET /api/deposits/:chain/:txid[?logIndex=&to=]` → `DepositTrace` (404 `not_found` when the
+    recorder never saw it). Stages block → detected → published → read (the group's last delivered id
+    vs the entry's time, or a `deposit_event` row) → credited.
+  - Telegram (`src/server/alerts.ts`): with `HUB_TELEGRAM_BOT_TOKEN` and `HUB_TELEGRAM_CHAT_ID` set, the
+    risk/delay problems are checked every 60 s; one message when a problem appears and when it clears
+    (dedup by problem id, kept across restarts), with links to `https://HUB_PUBLIC_HOST/<mask>/`.

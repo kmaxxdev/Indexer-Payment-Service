@@ -488,11 +488,11 @@ test('migration 4: a v3 database gets project_chains.service_sql, existing rows 
   // back to the v3 shape
   p.db.exec('ALTER TABLE project_chains DROP COLUMN service_sql; UPDATE schema_version SET version = 3;');
   migrate(p.db);
-  assert.equal((p.db.prepare('SELECT version FROM schema_version').get() as any).version, 4);
+  assert.equal((p.db.prepare('SELECT version FROM schema_version').get() as any).version, 5); // 4 and then 5 (deposits indexes)
   assert.equal((p.db.prepare("SELECT service_sql FROM project_chains WHERE chain = 'tron'").get() as any).service_sql, null);
   assert.equal((await p.json('GET', '/api/projects/zenith')).body.chainsDetail[0].serviceSql, defaultServiceSql('tron'));
   migrate(p.db); // idempotent
-  assert.equal((p.db.prepare('SELECT version FROM schema_version').get() as any).version, 4);
+  assert.equal((p.db.prepare('SELECT version FROM schema_version').get() as any).version, 5);
 });
 
 test('serviceSql: default per chain, validated like sql, null = default, "" = off (unset), sql/walletsSql unchanged', async () => {

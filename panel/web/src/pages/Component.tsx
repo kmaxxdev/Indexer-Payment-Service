@@ -28,9 +28,9 @@ function Detail(props: { id: string }) {
 
   return (
     <div>
-      <div class="mb-2 text-xs">
-        <A href="/" class="muted hover:underline">
-          ← {t('nav_overview')}
+      <div class="mb-2 text-[12.5px]">
+        <A href="/chains" class="link">
+          ← {t('nav_chains')}
         </A>
       </div>
 
@@ -58,10 +58,10 @@ function Detail(props: { id: string }) {
                   <button
                     role="tab"
                     aria-selected={tab() === x}
-                    class="-mb-px border-b-2 px-3 py-1.5 text-[13px] font-medium whitespace-nowrap"
+                    class="-mb-px border-b-2 px-3 py-2 text-[15px] font-medium whitespace-nowrap"
                     classList={{
-                      'border-emerald-500 text-zinc-900 dark:text-white': tab() === x,
-                      'border-transparent text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200': tab() !== x,
+                      'border-accent text-t1': tab() === x,
+                      'border-transparent t3 hover:text-t2': tab() !== x,
                     }}
                     onClick={() => setSp({ tab: x === 'mode' ? undefined : x }, { replace: true })}
                   >
@@ -98,12 +98,12 @@ function HeaderCard(props: { d: Accessor<ComponentDetail>; reload: () => void })
   return (
     <div class="card mb-3 p-3">
       <div class="flex flex-wrap items-center gap-2">
-        <h1 class="text-lg font-semibold">{c().label}</h1>
-        <span class="muted mono text-xs">{c().id}</span>
+        <h1 class="metal text-[28px] leading-tight font-semibold">{c().label}</h1>
+        <span class="muted mono text-[12.5px]">{c().id}</span>
         <StateBadge c={c()} />
         <span class="badge badge-blue">{c().mode ?? t('mode_none')}</span>
         <div class="ml-auto flex items-center gap-2">
-          <span class="muted text-xs">{c().enabled ? t('enabled') : t('disabled')}</span>
+          <span class="muted text-[12.5px]">{c().enabled ? t('enabled') : t('disabled')}</span>
           <Switch
             checked={c().enabled}
             label={c().enabled ? t('enabled') : t('disabled')}
@@ -120,7 +120,7 @@ function HeaderCard(props: { d: Accessor<ComponentDetail>; reload: () => void })
           </div>
         )}
       </Show>
-      <dl class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-3 lg:grid-cols-6">
+      <dl class="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-[12.5px] sm:grid-cols-3 lg:grid-cols-6">
         <Info label={t('version')} value={c().container?.version} mono />
         <Info label={t('dt_image')} value={c().container?.image} mono />
         <Info
@@ -142,7 +142,7 @@ function HeaderCard(props: { d: Accessor<ComponentDetail>; reload: () => void })
           {t('restart')}
         </ActionButton>
         <Show when={c().id === 'tron-node'}>
-          <A href="/node/tron" class="btn btn-ghost text-emerald-700 dark:text-emerald-400">
+          <A href="/node/tron" class="btn btn-ghost link">
             {t('open_node_page')} →
           </A>
         </Show>
@@ -164,7 +164,7 @@ function Info(props: { label: string; value: string | null | undefined; mono?: b
 
 // ---------------- Mode ----------------
 
-function ModeTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<void> }) {
+export function ModeTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<void> }) {
   const NONE = '__none__';
   const current = () => props.d().mode ?? NONE;
   const [selected, setSelected] = createSignal<string>(current());
@@ -264,7 +264,7 @@ function ModeTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<vo
                         onInput={(e) => setValues({ ...values(), [f.name]: e.currentTarget.value })}
                       />
                       <Show when={f.secret && masked()}>
-                        <span class="muted mt-0.5 block text-[11px]">{t('mode_secret_keep')}</span>
+                        <span class="muted mt-0.5 block text-[12.5px]">{t('mode_secret_keep')}</span>
                       </Show>
                     </label>
                   );
@@ -303,22 +303,22 @@ function ModeCard(props: { id: string; label: string; desc: string; selected: bo
       aria-checked={props.selected}
       class="card flex flex-col items-start gap-1 p-3 text-left transition-colors"
       classList={{
-        '!border-emerald-500 ring-1 ring-emerald-500': props.selected,
-        'hover:border-zinc-400 dark:hover:border-zinc-600': !props.selected,
+        '!border-accent ring-1 ring-accent': props.selected,
+        'hover:border-line-strong': !props.selected,
       }}
       onClick={() => props.onSelect(props.id)}
     >
       <div class="flex w-full items-center gap-2">
         <span
           class="inline-block size-3.5 shrink-0 rounded-full border-2"
-          classList={{ 'border-emerald-500 bg-emerald-500 shadow-[inset_0_0_0_2px_white] dark:shadow-[inset_0_0_0_2px_#18181b]': props.selected, 'border-zinc-400 dark:border-zinc-600': !props.selected }}
+          classList={{ 'border-accent bg-accent shadow-[inset_0_0_0_2px_#131418]': props.selected, 'border-line-strong': !props.selected }}
         />
-        <span class="font-medium">{props.label}</span>
+        <span class="text-[15px] font-semibold text-t1">{props.label}</span>
         <Show when={props.active}>
-          <span class="badge badge-green ml-auto">{t('mode_active')}</span>
+          <span class="t2 ml-auto text-[13px]">✓ {t('mode_active')}</span>
         </Show>
       </div>
-      <span class="muted text-xs">{props.desc}</span>
+      <span class="t3 text-[13px]">{props.desc}</span>
     </button>
   );
 }
@@ -328,7 +328,7 @@ function ModeCard(props: { id: string; label: string; desc: string; selected: bo
 const KEY_RE = /^[A-Z_][A-Z0-9_]*$/;
 const REVEAL_MS = 30_000;
 
-function EnvTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<void> }) {
+export function EnvTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<void> }) {
   // key → new override (string) or null (drop). Absent = untouched.
   const [draft, setDraft] = createSignal<Record<string, string | null>>({});
   const [editing, setEditing] = createSignal<Record<string, boolean>>({});
@@ -412,7 +412,7 @@ function EnvTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<voi
   return (
     <div>
       <div class="card overflow-hidden">
-        <div class={`hidden border-b border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-500 dark:border-zinc-800 dark:text-zinc-400 ${grid}`}>
+        <div class={`hidden border-b border-zinc-200 px-3 py-1.5 text-[12.5px] font-medium text-zinc-500 dark:border-zinc-800 dark:text-zinc-400 ${grid}`}>
           <div>{t('env_key')}</div>
           <div>{t('env_default')}</div>
           <div>{t('env_override')}</div>
@@ -433,7 +433,7 @@ function EnvTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<voi
                   <div class="min-w-0">
                     <div class="mono font-medium break-all">{k()}</div>
                     <Show when={r().description}>
-                      <div class="muted text-[11px] leading-snug">{r().description}</div>
+                      <div class="muted text-[12.5px] leading-snug">{r().description}</div>
                     </Show>
                   </div>
                   <Cell label={t('env_default')}>
@@ -537,9 +537,9 @@ function EnvTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<voi
           </button>
         </div>
         <Show when={keyErr()}>
-          <p class="mt-1 text-xs text-red-600 dark:text-red-400">{t('env_bad_key')}</p>
+          <p class="mt-1 text-[12.5px] text-red-600 dark:text-red-400">{t('env_bad_key')}</p>
         </Show>
-        <p class="muted mt-1 text-[11px]">{t('env_empty_unsets')}</p>
+        <p class="muted mt-1 text-[12.5px]">{t('env_empty_unsets')}</p>
       </div>
 
       <div class="sticky bottom-0 mt-3 flex flex-wrap items-center gap-2 bg-zinc-100/90 py-2 backdrop-blur dark:bg-zinc-950/90">
@@ -553,7 +553,7 @@ function EnvTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<voi
           {t('save_restart')}
         </button>
         <Show when={pending()}>
-          <span class="text-xs text-amber-700 dark:text-amber-400">{t('env_pending', { n: pending() })}</span>
+          <span class="text-[12.5px] text-amber-700 dark:text-amber-400">{t('env_pending', { n: pending() })}</span>
           <button
             class="btn btn-ghost btn-sm"
             onClick={() => {
@@ -572,7 +572,7 @@ function EnvTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<voi
 function Cell(props: { label: string; children: JSX.Element }) {
   return (
     <div class="flex min-w-0 gap-2 md:block">
-      <span class="muted w-28 shrink-0 text-xs md:hidden">{props.label}</span>
+      <span class="muted w-28 shrink-0 text-[12.5px] md:hidden">{props.label}</span>
       <div class="min-w-0 flex-1">{props.children}</div>
     </div>
   );
@@ -594,7 +594,7 @@ function SourceBadge(props: { s: EnvRow['source'] }) {
 
 // ---------------- Status ----------------
 
-function StatusTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<void> }) {
+export function StatusTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<void> }) {
   // Snapshot: the 10 s poll must not collapse what the user expanded.
   const [snap, setSnap] = createSignal<unknown>(props.d().status);
   const [meta, setMeta] = createSignal({ error: props.d().statusError, at: props.d().statusAt });
@@ -628,7 +628,7 @@ function StatusTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<
         </button>
       </div>
       <Show when={meta().at}>
-        <p class="muted mb-2 text-xs" title={fmtTime(meta().at)}>
+        <p class="muted mb-2 text-[12.5px]" title={fmtTime(meta().at)}>
           {t('status_at', { x: fmtAgo(meta().at) })}
         </p>
       </Show>
@@ -651,7 +651,7 @@ function StatusTab(props: { d: Accessor<ComponentDetail>; reload: () => Promise<
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
 
-function LogsTab(props: { id: string }) {
+export function LogsTab(props: { id: string }) {
   const [follow, setFollow] = createSignal(false);
   const [filter, setFilter] = createSignal('');
   const poll = createPoll(() => api.logs(props.id, 300), () => (follow() ? 5000 : false));
@@ -687,14 +687,14 @@ function LogsTab(props: { id: string }) {
           </Show>
           {t('refresh')}
         </button>
-        <span class="muted ml-auto text-xs">{t('logs_lines', { n: lines().length })}</span>
+        <span class="muted ml-auto text-[12.5px]">{t('logs_lines', { n: lines().length })}</span>
       </div>
       <Show when={poll.error()}>
         <div class="mb-2">
           <ErrorNote>{t('load_failed', { msg: poll.error() ?? '' })}</ErrorNote>
         </div>
       </Show>
-      <div ref={box} class="mono h-[65vh] overflow-auto rounded bg-zinc-950 p-2 text-[12px] leading-[1.45] text-zinc-200">
+      <div ref={box} class="mono h-[65vh] overflow-auto rounded bg-zinc-950 p-2 text-[12.5px] leading-[1.45] text-zinc-200">
         <Show when={lines().length > 0} fallback={<div class="text-zinc-500">{poll.data() ? t('logs_empty') : t('loading')}</div>}>
           <For each={lines()}>{(l) => <div class={`break-all whitespace-pre-wrap ${tone(l)}`}>{l || ' '}</div>}</For>
         </Show>

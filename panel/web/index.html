@@ -3,13 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0B0C0E" />
     <!-- the panel server rewrites this to /<mask>/ under the admin mask (src/base.ts) -->
     <base href="/" />
-    <title>indexer-hub</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2310b981'/%3E%3Cpath d='M4 4v8M12 4v8M4 8h8' stroke='%23052e1c' stroke-width='2'/%3E%3C/svg%3E" />
+    <title>Indexer hub</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%236B5BEF'/%3E%3Cpath d='M4 4v8M12 4v8M4 8h8' stroke='%23EDEEF0' stroke-width='2'/%3E%3C/svg%3E" />
   </head>
-  <body>
+  <body style="background:#0B0C0E">
     <div id="root"></div>
     <script type="module" src="/src/index.tsx"></script>
   </body>

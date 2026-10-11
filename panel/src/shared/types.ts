@@ -203,3 +203,57 @@ export type RoutesList = {
   lastApply: (ApplyResult & { dirty: boolean }) | null;
   warnings: string[];
 };
+
+// ── health, delivery, search, deposit trace (GET /api/health, /api/projects/:slug/delivery,
+// /api/search?q=, /api/deposits/:chain/:txid) ──
+export type Severity = 'risk' | 'delay' | 'info';
+export type Problem = { id: string; severity: Severity; title: string; detail: string; since: string | null; href: string | null };
+export type PipelineRow = {
+  chain: ChainId;
+  component: string;
+  enabled: boolean;
+  running: boolean;
+  provider: string | null; // the component's mode id (null = compose default)
+  source: string; // human label of where blocks come from
+  lastEventAt: string | null; // last deposit the recorder saw on this chain
+  behindSec: number | null; // from the indexer's /status (null = unknown)
+  published24h: number;
+  readers: { total: number; ok: number; stalled: number }; // project streams on this chain
+};
+export type ReaderState = 'ok' | 'stalled' | 'no_reader' | 'unknown';
+export type ProjectHealth = {
+  slug: string;
+  name: string;
+  enabled: boolean;
+  chains: ChainId[];
+  readers: { state: ReaderState; pending: number; oldestPendingMs: number | null; detail: string };
+  detected24h: number;
+  credited24h: number | null;
+  notCredited: number | null; // detected > 10 min ago and not credited (null = credit check off/failed)
+  lastDepositAt: string | null;
+};
+export type CapacityRow = { id: string; name: string; used: number | null; total: number | null; unit: string; note: string; level: 'ok' | 'warn' | 'risk' };
+export type Health = { verdict: 'ok' | 'degraded' | 'at_risk'; checkedAt: string; problems: Problem[]; pipeline: PipelineRow[]; projects: ProjectHealth[]; capacity: CapacityRow[] };
+
+export type StreamReader = { name: string; pending: number; idleMs: number };
+export type DeliveryChain = {
+  chain: ChainId;
+  stream: string;
+  detected24h: number;
+  pending: number;
+  oldestPendingMs: number | null;
+  state: ReaderState;
+  readers: StreamReader[];
+  credited24h: number | null;
+  ignored24h: number | null;
+  watched: number | null; // the indexer's /watch/count (deposits)
+  inDb: number | null; // count of the chain's cold-load sql in the project's Postgres
+};
+export type NotCredited = { chain: ChainId; txid: string; logIndex: number; to: string; asset: string; amountRaw: string; decimals: number; detectedAt: string; reason: string };
+export type Delivery = { chains: DeliveryChain[]; notCredited: NotCredited[]; creditCheck: 'ok' | 'no_table' | 'error' | 'off'; creditError: string | null };
+
+export type SearchHit = { kind: 'deposit' | 'wallet' | 'project'; project: string | null; chain: ChainId | null; title: string; detail: string; href: string; deposit?: Deposit };
+export type SearchResult = { q: string; hits: SearchHit[] };
+
+export type TraceStage = { key: 'block' | 'detected' | 'published' | 'read' | 'credited'; state: 'done' | 'pending' | 'failed' | 'unknown'; at: string | null; detail: string };
+export type DepositTrace = { deposit: Deposit; project: string; stages: TraceStage[]; verdict: string; verdictLevel: 'ok' | 'delay' | 'risk' };

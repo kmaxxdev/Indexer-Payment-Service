@@ -37,7 +37,7 @@ const comps = [
   mk('ton-indexer', 'TON indexer', 'indexer', { mode: 'tonapi' }),
   mk('sol-indexer', 'Solana indexer', 'indexer', { mode: 'helius', health: { ok: false, summary: 'helius: 401 unauthorized' } }),
   ...[
-    ['ethereum', 'Ethereum', 'quicknode'],
+    ['ethereum', 'Ethereum', 'public'],
     ['bsc', 'BNB Chain', 'quicknode'],
     ['polygon', 'Polygon', 'alchemy'],
     ['base', 'Base', 'alchemy'],
@@ -48,6 +48,8 @@ const comps = [
       ? mk(`${c}-indexer`, `${l} indexer`, 'indexer', { enabled: false, mode, container: { id: 'x', name: 'x', state: 'exited', health: null, startedAt: ago(99999), image: 'indexer-hub/evm', restartCount: 0, version: null }, stats: null, health: null })
       : mk(`${c}-indexer`, `${l} indexer`, 'indexer', { mode, container: { id: c, name: `hub-${c}-indexer-1`, state: 'running', health: 'healthy', startedAt: ago(3600 * 5), image: 'indexer-hub/evm', restartCount: 0, version: '0.5.0' } }),
   ),
+  mk('eth-node', 'Ethereum node (Erigon 3 + Caplin)', 'node', { enabled: false, container: { id: 'e', name: 'hub-eth-node-1', state: 'exited', health: null, startedAt: null, image: 'indexer-hub/eth-node', restartCount: 0, version: null }, stats: null, health: null, disk: { bytes: 0, measuredAt: ago(600) } }),
+  mk('bsc-node', 'BSC fast node (bnb-chain geth)', 'node', { enabled: false, container: null, stats: null, health: null }),
   mk('pumpfun-observer', 'pump.fun trades observer', 'observer', { mode: 'helius' }),
   mk('dragonfly', 'Dragonfly', 'store', { disk: { bytes: 2.4 * GB, measuredAt: ago(300) }, health: null, mode: null, container: { id: 'd', name: 'hub-dragonfly-1', state: 'running', health: null, startedAt: ago(86400 * 3), image: 'dragonflydb/dragonfly', restartCount: 0, version: '1.30' } }),
   mk('edge', 'Edge router', 'edge', { health: null, stats: null, container: null }),
@@ -59,6 +61,17 @@ const modesFor = {
     { id: 'trongrid', label: 'TronGrid', fields: [{ name: 'api_key', label: 'API key', secret: true, required: true }] },
     { id: 'custom', label: 'Custom', fields: [{ name: 'endpoints', label: 'Endpoints', secret: false }, { name: 'api_key', label: 'API key', secret: true }, { name: 'node_token', label: 'Node token', secret: true }] },
   ],
+  ...Object.fromEntries(
+    ['ethereum', 'bsc', 'polygon', 'base', 'arbitrum', 'optimism'].map((c) => [
+      `${c}-indexer`,
+      [
+        { id: 'public', label: 'Public RPC (default)', fields: [] },
+        { id: 'quicknode', label: 'QuickNode (public as fallback)', fields: [{ name: 'url', label: 'QuickNode URL', secret: true, required: true }] },
+        { id: 'own', label: 'Custom RPC URL(s)', fields: [{ name: 'urls', label: 'RPC URLs', secret: true, required: true }] },
+        ...(c === 'ethereum' || c === 'bsc' ? [{ id: 'hub-node', label: `Own node (${c === 'ethereum' ? 'eth' : 'bsc'}-node, start it on the Nodes page)`, fields: [] }] : []),
+      ],
+    ]),
+  ),
   'sol-indexer': [{ id: 'helius', label: 'Helius', fields: [{ name: 'api_key', label: 'API key', secret: true }, { name: 'rpc_url', label: 'RPC URL', secret: false }] }],
 };
 const env = {
@@ -240,6 +253,18 @@ async function api(req, res, path, query) {
   if (mm) {
     tokens = tokens.filter((x) => x.id !== decodeURIComponent(mm[1]));
     return json(res, 200, { ok: true });
+  }
+  if (path === '/api/health' && m === 'GET') return json(res, 200, mockHealth());
+  if (path === '/api/search' && m === 'GET') return json(res, 200, mockSearch(query.get('q') ?? ''));
+  mm = path.match(/^\/api\/deposits\/(\w+)\/(.+)$/);
+  if (mm && m === 'GET') {
+    const t = mockTrace(mm[1], decodeURIComponent(mm[2]));
+    return t ? json(res, 200, t) : json(res, 404, { error: 'not_found', message: 'deposit not in the hub' });
+  }
+  mm = path.match(/^\/api\/projects\/([^/]+)\/delivery$/);
+  if (mm && m === 'GET') {
+    const p = projects.find((x) => x.slug === decodeURIComponent(mm[1]));
+    return p ? json(res, 200, mockDelivery(p)) : json(res, 404, { error: 'not_found', message: 'unknown project' });
   }
   const pr = await projectsApi(req, res, path, query, m);
   if (pr !== undefined) return pr;
@@ -568,6 +593,131 @@ async function projectsApi(req, res, path, query, m) {
     });
   }
   return json(res, 404, { error: 'not_found', message: path });
+}
+
+// ── health / delivery / search / trace (shapes: src/shared/types.ts) ──
+const DAY = 86400_000;
+const onChains = (p) => Object.values(p.chains).filter((c) => c.enabled && c.tenantId !== null);
+const readerOf = (p, chain) => (p.slug === 'zenith' && chain === 'solana' ? { state: 'stalled', pending: 37, oldestPendingMs: 14 * 60_000 } : p.slug === 'polaris' && chain === 'bsc' ? { state: 'no_reader', pending: 0, oldestPendingMs: null } : { state: 'ok', pending: 0, oldestPendingMs: null });
+const isCredited = (d) => d.asset !== '???' && Number(d.id) % 17 !== 0;
+function mockHealth() {
+  const pipeline = CHAINS.map((chain) => {
+    const comp = comps.find((c) => c.id === compOf(chain));
+    const ps = projects.filter((p) => p.enabled && onChains(p).some((c) => c.chain === chain));
+    const deps = projects.flatMap((p) => depositsOf(p.slug)).filter((d) => d.chain === chain);
+    const st = ps.map((p) => readerOf(p, chain).state);
+    return {
+      chain,
+      component: compOf(chain),
+      enabled: comp?.enabled ?? false,
+      running: comp?.container?.state === 'running',
+      provider: comp?.mode ?? null,
+      source: chain === 'tron' && comp?.mode === 'own' ? 'own node (tron-node)' : comp?.mode ? `${comp.mode}` : 'compose default',
+      lastEventAt: deps[0]?.recordedAt ?? null,
+      behindSec: chain === 'solana' || chain === 'ton' ? null : chain === 'ethereum' ? 96 : 6,
+      published24h: deps.filter((d) => (d.blockTsMs ?? 0) > Date.now() - DAY).length,
+      readers: { total: st.length, ok: st.filter((x) => x === 'ok').length, stalled: st.filter((x) => x === 'stalled').length },
+    };
+  });
+  const ph = projects.map((p) => {
+    const chains = onChains(p).map((c) => c.chain);
+    const rs = chains.map((c) => readerOf(p, c));
+    const worst = rs.find((r) => r.state === 'stalled') ?? rs.find((r) => r.state === 'no_reader') ?? rs[0] ?? { state: 'unknown', pending: 0, oldestPendingMs: null };
+    const d24 = depositsOf(p.slug).filter((d) => (d.blockTsMs ?? 0) > Date.now() - DAY);
+    return {
+      slug: p.slug,
+      name: p.name,
+      enabled: p.enabled,
+      chains,
+      readers: { ...worst, detail: worst.state === 'stalled' ? 'solana: 37 unread, consumer idle 14 min' : worst.state === 'no_reader' ? 'bsc: no consumer group' : 'all streams read' },
+      detected24h: d24.length,
+      credited24h: p.slug === 'zenith' ? null : d24.filter(isCredited).length,
+      notCredited: p.slug === 'zenith' ? null : d24.filter((d) => !isCredited(d) && (d.blockTsMs ?? 0) < Date.now() - 600_000).length,
+      lastDepositAt: depositsOf(p.slug)[0]?.recordedAt ?? null,
+    };
+  });
+  const problems = [
+    { id: 'stalled:zenith:solana', severity: 'risk', title: 'App Zenith: solana reader stalled', detail: '37 unread on solana:deposits:zenith, oldest 14 min', since: ago(840), href: '/projects/zenith' },
+    { id: 'noreader:polaris:bsc', severity: 'delay', title: 'Polaris store: nobody reads bsc', detail: 'no consumer group on bsc:deposits:polaris', since: null, href: '/projects/polaris' },
+    { id: 'unhealthy:sol-indexer', severity: 'delay', title: 'sol-indexer reports a problem', detail: 'helius: 401 unauthorized', since: null, href: '/c/sol-indexer' },
+    { id: 'chainoff:polaris:optimism', severity: 'info', title: 'optimism-indexer is switched off', detail: 'no project uses it yet', since: null, href: '/c/optimism-indexer' },
+  ];
+  return {
+    verdict: 'at_risk',
+    checkedAt: now(),
+    problems,
+    pipeline,
+    projects: ph,
+    capacity: [
+      { id: 'tron-disk', name: 'TRON node disk', used: 381, total: 450, unit: 'GB', note: 'prunes above 450 GB', level: 'warn' },
+      { id: 'dragonfly-mem', name: 'Dragonfly memory', used: 2.4, total: 8, unit: 'GB', note: '', level: 'ok' },
+      { id: 'host-disk', name: 'Server disk', used: 395, total: 1800, unit: 'GB', note: '', level: 'ok' },
+    ],
+  };
+}
+function mockDelivery(p) {
+  const deps = depositsOf(p.slug);
+  const chains = onChains(p).map((c) => {
+    const cd = deps.filter((d) => d.chain === c.chain);
+    const d24 = cd.filter((d) => (d.blockTsMs ?? 0) > Date.now() - DAY);
+    const r = readerOf(p, c.chain);
+    return {
+      chain: c.chain,
+      stream: c.stream,
+      detected24h: d24.length,
+      pending: r.pending,
+      oldestPendingMs: r.oldestPendingMs,
+      state: r.state,
+      readers: r.state === 'no_reader' ? [] : [{ name: `${p.slug}-payments-1`, pending: r.pending, idleMs: r.state === 'stalled' ? 14 * 60_000 : 1200 }],
+      credited24h: p.slug === 'zenith' ? null : d24.filter(isCredited).length,
+      ignored24h: p.slug === 'zenith' ? null : d24.filter((d) => d.asset === '???').length,
+      watched: walletsOf(p.slug, c.chain).length,
+      inDb: walletsOf(p.slug, c.chain).length + (c.chain === 'tron' ? 2 : 0),
+    };
+  });
+  const notCredited =
+    p.slug === 'zenith'
+      ? []
+      : deps
+          .filter((d) => !isCredited(d) && (d.blockTsMs ?? 0) > Date.now() - DAY && (d.blockTsMs ?? 0) < Date.now() - 600_000)
+          .slice(0, 20)
+          .map((d) => ({ chain: d.chain, txid: d.txid, logIndex: Number(d.logIndex), to: d.to, asset: d.asset, amountRaw: d.amountRaw, decimals: d.decimals ?? 0, detectedAt: d.recordedAt, reason: d.asset === '???' ? 'unknown token' : 'no CREDITED row in deposit_event' }));
+  return { chains, notCredited, creditCheck: p.slug === 'zenith' ? 'no_table' : 'ok', creditError: null };
+}
+function mockSearch(q) {
+  const ql = q.trim().toLowerCase();
+  const hits = [];
+  if (ql.length >= 2)
+    for (const p of projects) if (p.slug.includes(ql) || p.name.toLowerCase().includes(ql)) hits.push({ kind: 'project', project: p.slug, chain: null, title: p.name, detail: p.slug, href: `/projects/${p.slug}` });
+  if (ql.length >= 6) {
+    const all = projects.flatMap((p) => depositsOf(p.slug));
+    for (const d of all.filter((d) => d.txid.toLowerCase().startsWith(ql)).slice(0, 20))
+      hits.push({ kind: 'deposit', project: d.tenant, chain: d.chain, title: `${d.chain} ${d.txid}`, detail: `${d.amountRaw} ${d.asset} → ${d.to} (${d.tenant})`, href: `/search?chain=${d.chain}&txid=${encodeURIComponent(d.txid)}`, deposit: d });
+    const seen = new Set();
+    for (const d of all.filter((d) => d.to.toLowerCase().startsWith(ql))) {
+      if (seen.has(d.chain + d.to)) continue;
+      seen.add(d.chain + d.to);
+      hits.push({ kind: 'wallet', project: d.tenant, chain: d.chain, title: d.to, detail: `${d.tenant} · ${d.chain}`, href: `/projects/${d.tenant}?chain=${d.chain}&q=${encodeURIComponent(d.to)}` });
+    }
+  }
+  return { q, hits };
+}
+function mockTrace(chain, txid) {
+  const d = projects.flatMap((p) => depositsOf(p.slug)).find((x) => x.chain === chain && x.txid.toLowerCase() === txid.toLowerCase());
+  if (!d) return null;
+  const rec = Date.parse(d.recordedAt);
+  const at = (ms) => new Date(rec + ms).toISOString();
+  const credited = isCredited(d);
+  const stalled = d.tenant === 'zenith' && chain === 'solana';
+  const stages = [
+    { key: 'block', state: 'done', at: d.blockTsMs ? new Date(d.blockTsMs).toISOString() : null, detail: `block ${d.block}` },
+    { key: 'detected', state: 'done', at: d.recordedAt, detail: `${compOf(chain)}` },
+    { key: 'published', state: 'done', at: at(40), detail: `${chain}:deposits:${d.tenant}` },
+    { key: 'read', state: stalled ? 'pending' : 'done', at: stalled ? null : at(900), detail: stalled ? 'unread: the reader is idle' : `${d.tenant}-payments-1` },
+    { key: 'credited', state: d.tenant === 'zenith' ? 'unknown' : credited ? 'done' : 'failed', at: credited && d.tenant !== 'zenith' ? at(2100) : null, detail: d.tenant === 'zenith' ? 'credit check off (no deposit_event table)' : credited ? 'CREDITED in deposit_event' : 'no CREDITED row' },
+  ];
+  const level = stalled || (!credited && d.tenant !== 'zenith') ? 'risk' : 'ok';
+  return { deposit: d, project: d.tenant, stages, verdict: level === 'ok' ? 'Delivered and credited' : stalled ? 'Stuck: the project has not read it' : 'Read, but not credited', verdictLevel: level };
 }
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };

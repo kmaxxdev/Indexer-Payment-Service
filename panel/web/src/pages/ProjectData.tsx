@@ -11,15 +11,15 @@ const DAY = 86_400_000;
 
 export function Segmented<T extends string>(props: { value: T; options: { value: T; label: string }[]; onChange: (v: T) => void; label?: string }) {
   return (
-    <div class="inline-flex overflow-hidden rounded-md border border-zinc-300 text-xs dark:border-zinc-700" role="group" aria-label={props.label}>
+    <div class="inline-flex overflow-hidden rounded-md border border-line text-xs" role="group" aria-label={props.label}>
       <For each={props.options}>
         {(o) => (
           <button
             type="button"
             class="px-2.5 py-1 font-medium whitespace-nowrap"
             classList={{
-              'bg-zinc-800 text-white dark:bg-zinc-200 dark:text-zinc-900': props.value === o.value,
-              'text-zinc-600 hover:bg-zinc-200 dark:text-zinc-400 dark:hover:bg-zinc-800': props.value !== o.value,
+              'bg-[#1D1F24] text-t1': props.value === o.value,
+              't3 hover:text-t2': props.value !== o.value,
             }}
             aria-pressed={props.value === o.value}
             onClick={() => props.onChange(o.value)}
@@ -120,7 +120,7 @@ export function WalletsTab(props: { ctx: ProjectCtx }) {
           <label class="flex items-center gap-1.5 text-[13px] whitespace-nowrap">
             <input
               type="checkbox"
-              class="accent-emerald-600"
+              class="accent-[#8B7BFF]"
               checked={onlyNew()}
               onChange={(e) => {
                 setOffset(0);

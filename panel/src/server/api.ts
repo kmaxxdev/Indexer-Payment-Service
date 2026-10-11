@@ -18,6 +18,7 @@ import type { Hub } from './hub.ts';
 import type { Logger } from './log.ts';
 import type { EdgeService } from './routes.ts';
 import { CHAINS, chainInfo, getComponent, isChainId, upstreamChoices } from './components.ts';
+import { HealthService } from './health.ts';
 import { buildConnectInfo, type ProjectService } from './projects.ts';
 import type { ProjectDb } from './projectdb.ts';
 import { depositCounts, depositPage, type RecorderStatus } from './recorder.ts';
@@ -34,6 +35,8 @@ export type Deps = {
   projectDb: ProjectDb;
   recorder: { status(): RecorderStatus };
   limits?: LoginLimits;
+  /** Health, delivery, search, trace; default: one without Dragonfly stream inspection (readers unknown). */
+  health?: HealthService;
 };
 
 export type LoginLimits = {
@@ -106,7 +109,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
 };
 
 function serveFile(file: string, cache: string): Response {
@@ -602,6 +605,19 @@ export function createApp(d: Deps): Hono<Env> {
     const stats: ProjectStats = { chains, recorder: d.recorder.status() };
     return c.json(stats);
   });
+
+  // ── health, delivery, search, deposit trace ──
+  const health = d.health ?? new HealthService({ db: d.db, hub: d.hub, projects: d.projects, projectDb: d.projectDb, streams: null, log: d.log });
+
+  api.get('/health', async (c) => c.json(await health.health()));
+
+  api.get('/projects/:slug/delivery', async (c) => c.json(await health.delivery(slugOf(c))));
+
+  api.get('/search', (c) => c.json(health.search(c.req.query('q') ?? '')));
+
+  api.get('/deposits/:chain/:txid', async (c) =>
+    c.json(await health.trace(c.req.param('chain'), c.req.param('txid'), { logIndex: c.req.query('logIndex') ?? null, to: c.req.query('to') ?? null })),
+  );
 
   // ── apply (restart indexers whose tenants changed) ──
   api.get('/apply', (c) => c.json({ pending: d.projects.pending() }));
