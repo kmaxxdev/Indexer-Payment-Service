@@ -43,6 +43,12 @@ if [ -z "${HUB_COMPONENT:-}" ]; then
   exec "$@"
 fi
 
+# While it waits the shell may be PID 1, which ignores a SIGTERM it has no trap for: `docker stop`
+# would then sit out the whole grace period (300 s on the TRON node) on every redeploy. Sleeping in
+# the background lets the trap fire at once; `exec` below drops it for the component itself.
+trap 'exit 143' TERM INT
+nap() { sleep "$1" & wait $!; }
+
 # The checks run in a subshell so that overlays read while waiting never pile up in the env the
 # component gets: only the overlay fetched right before exec is applied.
 # 0 = switched off, 1 = switched on, 2 = no usable answer from the panel.
@@ -66,23 +72,23 @@ while :; do
   if [ "$st" = 0 ]; then
     [ "$said_off" = 1 ] || hlog "$HUB_COMPONENT is switched off in the panel; waiting (re-checking every 30 s)"
     said_off=1
-    sleep 30
+    nap 30
     continue
   fi
   # no answer
   if [ "$waited" -lt 30 ]; then
-    sleep 5; waited=$((waited + 5)); continue
+    nap 5; waited=$((waited + 5)); continue
   fi
   if [ "${HUB_DISABLED:-}" = 1 ]; then
     [ "$said_off" = 1 ] || hlog "$HUB_COMPONENT is off by default and the panel does not answer; waiting (re-checking every 30 s)"
     said_off=1
-    sleep 30
+    nap 30
     continue
   fi
   if [ "${HUB_REQUIRE_PANEL:-}" = 1 ]; then
     [ "$said_off" = 2 ] || hlog "$HUB_COMPONENT needs the panel (its tenants live there) and $HUB_PANEL_URL does not answer; waiting (re-checking every 30 s)"
     said_off=2
-    sleep 30
+    nap 30
     continue
   fi
   hlog "$HUB_COMPONENT: the panel at $HUB_PANEL_URL did not answer for 30 s: starting on the compose env only"

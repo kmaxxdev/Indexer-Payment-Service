@@ -632,18 +632,23 @@ export function createApp(d: Deps): Hono<Env> {
     for (const id of ids) if (!indexers.has(id)) throw new HttpError(400, 'bad_request', `${id} is not an indexer`);
     const restarted: string[] = [];
     const failed: { component: string; error: string }[] = [];
-    for (const id of ids) {
-      const at = new Date().toISOString();
-      try {
-        const { container } = await d.hub.scope.resolve(id);
-        if (container.State !== 'running') throw new HttpError(409, 'not_running', 'not running: it picks the change up when it starts');
-        await d.hub.action(id, 'restart');
-        d.projects.markApplied([id], at);
-        restarted.push(id);
-      } catch (e) {
-        failed.push({ component: id, error: (e as Error).message.slice(0, 300) });
-      }
-    }
+    // In parallel: the request goes through Cloudflare, which gives up after 100 s.
+    await Promise.all(
+      ids.map(async (id) => {
+        const at = new Date().toISOString();
+        try {
+          const { container } = await d.hub.scope.resolve(id);
+          if (container.State !== 'running') throw new HttpError(409, 'not_running', 'not running: it picks the change up when it starts');
+          await d.hub.action(id, 'restart');
+          d.projects.markApplied([id], at);
+          restarted.push(id);
+        } catch (e) {
+          failed.push({ component: id, error: (e as Error).message.slice(0, 300) });
+        }
+      }),
+    );
+    restarted.sort((a, b) => ids.indexOf(a) - ids.indexOf(b));
+    failed.sort((a, b) => ids.indexOf(a.component) - ids.indexOf(b.component));
     log(c, 'projects.apply', null, { restarted, failed: failed.map((f) => f.component) });
     const res: ProjectsApplyResult = { restarted, failed };
     return c.json(res);

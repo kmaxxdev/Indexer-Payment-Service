@@ -117,6 +117,13 @@ export default function NewProjectPage() {
     run(async () => {
       try {
         for (const c of sel()) await api.updateChain(slug(), c, { enabled: true });
+      } catch (e) {
+        throw new Error(t('pr_apply_failed', { msg: errMsg(e) }));
+      }
+      // The chains are on from here: whatever happens with the restarts, step 5 must still show the
+      // credentials, which exist only in this page.
+      let failure: string | null = null;
+      try {
         for (const id of toStart()) {
           await api.setEnabled(id, true);
           await api.action(id, 'start').catch(() => undefined);
@@ -125,12 +132,13 @@ export default function NewProjectPage() {
         const mine = sel().map((c) => CHAIN_META[c].component);
         const list = pend.filter((id) => mine.includes(id));
         if (list.length) await api.apply(list);
-        setConnect(await api.connect(slug()));
-        void refreshApply();
-        setStep(5);
       } catch (e) {
-        throw new Error(t('pr_apply_failed', { msg: errMsg(e) }));
+        failure = t('pr_apply_failed', { msg: errMsg(e) });
       }
+      setConnect(await api.connect(slug()).catch(() => null));
+      void refreshApply();
+      setStep(5);
+      if (failure) throw new Error(failure);
     });
 
   return (
