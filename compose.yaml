@@ -116,6 +116,11 @@ services:
       - edge_config:/config
     # :8080 = the public server (Coolify domain), :8081 = the private one for the projects on this host
     ports: ["${HUB_BIND_IP:-10.0.5.1}:${EDGE_PRIVATE_PUBLISH_PORT:-21000}:8081"]
+    labels:
+      # The edge sits on two networks and Coolify's proxy is only on the resource's own one (named
+      # after its UUID). Without this Traefik picks either address per deploy, and the hub network's
+      # one answers nothing: every request then ends in a 504 after 30 s.
+      traefik.docker.network: ${COOLIFY_RESOURCE_UUID:-}
 
   # ── the one Dragonfly ──────────────────────────────────────────────────────────────────────────
   # Not a cache: the deposit streams the projects read, the seen markers and the cursors of every chain
