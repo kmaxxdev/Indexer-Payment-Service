@@ -109,6 +109,8 @@ Accounts for the panel exist only through the CLI in the panel container (Coolif
    
    Leave `HUB_PROJECT` empty.
 3. Domains: set **only** `edge` → `https://hub.example.net:8080`. No other service gets a domain.
+   The `traefik.docker.network` label of `edge` in `compose.yaml` must be the resource UUID (Coolify's
+   network for it): with a new resource, change it, or the domain answers 504 after some deploys.
 4. Deploy, then in the panel container: `hub user add <login>`, and log in at `https://hub.example.net/<mask>/`.
 5. Backups: the `panel_data` volume (projects, encrypted DB URLs, deposit history) together with
    `HUB_MASTER_KEY`, and the `dragonfly` volume. On Coolify, volumes are named `<resource uuid>_<name>`.
