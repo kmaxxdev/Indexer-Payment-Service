@@ -88,12 +88,17 @@ export function cpuPercent(s: any): number {
   return Math.round((cpuDelta / sysDelta) * online * 100 * 100) / 100;
 }
 
-/** Memory in use as `docker stats` shows it (usage minus the inactive page cache). */
+/**
+ * Memory in use without the page cache. `docker stats` only takes the inactive cache off, so a
+ * container that reads a big database (the TRON node: ~24 GB of LevelDB files next to a 32 GB heap)
+ * shows its limit as full while the kernel can drop the cache at any time. cgroup v2 counts the
+ * cache as `file`, v1 as `total_cache` / `cache`.
+ */
 export function memUsage(s: any): { memBytes: number; memLimit: number } {
   const m = s?.memory_stats ?? {};
   const usage = Number(m.usage ?? 0);
   const st = m.stats ?? {};
-  const cache = Number(st.inactive_file ?? st.total_inactive_file ?? 0);
+  const cache = Number(st.file ?? st.total_cache ?? st.cache ?? st.inactive_file ?? st.total_inactive_file ?? 0);
   return { memBytes: Math.max(0, usage - (cache < usage ? cache : 0)), memLimit: Number(m.limit ?? 0) };
 }
 
