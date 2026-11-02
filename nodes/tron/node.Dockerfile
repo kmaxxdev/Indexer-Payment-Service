@@ -4,7 +4,7 @@
 # TRON_VERSION is the java-tron release of both the node and the Toolkit (they must match: the
 # Toolkit prunes the node's database, see node-entrypoint.sh 1d). Mandatory releases must be
 # installed before they activate: https://github.com/tronprotocol/java-tron/releases
-ARG TRON_VERSION=GreatVoyage-v4.8.2.3
+ARG TRON_VERSION=GreatVoyage-v4.8.2.4
 FROM tronprotocol/java-tron:${TRON_VERSION}
 ARG TRON_VERSION
 ADD https://github.com/tronprotocol/java-tron/releases/download/${TRON_VERSION}/Toolkit.jar /node/Toolkit.jar

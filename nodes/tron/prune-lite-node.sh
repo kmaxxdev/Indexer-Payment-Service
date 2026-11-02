@@ -19,7 +19,7 @@
 # Env (all optional):
 #   NODE_CONTAINER   container name; default: the running container whose name starts with tron-node
 #   DATA_DIR         host dir mounted at /snapshot (compose: NODE_DATA_DIR); default /data/tron-node
-#   TOOLKIT_VERSION  java-tron release tag for Toolkit.jar; default GreatVoyage-v4.8.2.3 (= node.Dockerfile FROM)
+#   TOOLKIT_VERSION  java-tron release tag for Toolkit.jar; default GreatVoyage-v4.8.2.4 (= node.Dockerfile FROM)
 #   TOOLKIT_HEAP     Java heap for the Toolkit; default 8g
 #   SYNC_TIMEOUT_S   how long the restarted node may take to answer and move its head; default 3600
 #   MIN_FREE_GB      refuse to start below this much free space on DATA_DIR; default 200
@@ -55,7 +55,7 @@ MOUNT="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/snapshot"}}{
 
 # The Toolkit must match the node's java-tron version: keep this default equal to the FROM tag
 # of node.Dockerfile (tronprotocol/java-tron:<tag>), or pass TOOLKIT_VERSION.
-TOOLKIT_VERSION="${TOOLKIT_VERSION:-GreatVoyage-v4.8.2.3}"
+TOOLKIT_VERSION="${TOOLKIT_VERSION:-GreatVoyage-v4.8.2.4}"
 JAR="$TOOLS/Toolkit-$TOOLKIT_VERSION.jar"
 
 http_head() {
